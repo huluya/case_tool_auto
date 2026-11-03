@@ -58,7 +58,7 @@
             <div class="toolbar-left">
               <span id="current-version-name" style="font-weight:600;color:#303133"></span>
               <button id="btn-add-version">新建版本</button>
-              <button id="btn-requirements" class="secondary" title="查看当前版本需求记录">需求记录</button>
+              <button id="btn-requirements" class="secondary requirement-btn" title="查看当前版本需求记录">需求记录</button>
               <button id="btn-refresh-cases" class="secondary" title="仅刷新当前版本的用例">刷新用例</button>
             </div>
             <div class="toolbar-primary-actions">
@@ -153,7 +153,7 @@
     </div>
   </div>
 
-  <!-- 版本需求记录弹窗：独立于用例表格，支持文字、表格和图片记录 -->
+  <!-- 版本需求记录弹窗：独立于用例表格，支持文字、表格、图片和任意类型文件 -->
   <div class="modal-overlay" id="requirement-modal">
     <div class="modal requirement-modal">
       <div class="modal-header">

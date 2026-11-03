@@ -1,5 +1,5 @@
 const INITIAL_FORMAT={color:'#303133',fontSize:14,bold:false,italic:false,underline:false,strike:false,textAlign:'left'};
-let state={projects:[],currentProject:null,currentVersion:null,versions:{},expandedProjects:new Set(),columns:[],pendingColumnWidths:{},pendingColumnWidthSaves:{},cases:[],merges:[],page:1,pageSize:100,total:0,keyword:'',statusFilters:[],summaryFieldKey:'remark',summaryShowImages:false,columnTotals:{},columnUnits:{},editingCase:null,editingCell:null,inlineEditing:null,editMode:false,mergeMode:false,mergeAnchor:null,selectedMerge:null,sidebarCollapsed:false,quickAddRow:false,actionsCollapsed:true,currentUser:null,quickInsertTarget:null,quickInsertCount:1,caseClipboard:null,casePasteTargetId:null,caseClipboardBusy:false,pendingImages:[],pendingEmbeddedImages:[],caseImages:[],caseModalUploadedImageIds:[],caseModalSaving:false,formatRowCaseId:null,formatPainterStyle:null,formatPainterSource:null,formatToolbarInteraction:false,defaultFormats:{},defaultFormat:{...INITIAL_FORMAT},quickFormatColor:'#f56c6c',casesLoadSerial:0,statsLoadSerial:0,requirements:[],requirementScope:null,editingRequirement:null,requirementCreating:false,requirementPendingFiles:[],backupPage:false,backups:[],selectedBackup:null};
+let state={projects:[],currentProject:null,currentVersion:null,versions:{},expandedProjects:new Set(),columns:[],pendingColumnWidths:{},pendingColumnWidthSaves:{},cases:[],merges:[],page:1,pageSize:100,pageSizeAuto:true,total:0,keyword:'',statusFilters:[],summaryFieldKey:'remark',summaryShowImages:false,columnTotals:{},columnUnits:{},editingCase:null,editingCell:null,inlineEditing:null,editMode:false,editModeTransition:0,editModePending:false,mergeMode:false,mergeAnchor:null,selectedMerge:null,sidebarCollapsed:false,quickAddRow:false,actionsCollapsed:true,currentUser:null,quickInsertTarget:null,quickInsertCount:1,caseClipboard:null,casePasteTargetId:null,caseClipboardBusy:false,pendingImages:[],pendingEmbeddedImages:[],caseImages:[],caseModalUploadedImageIds:[],caseModalSaving:false,formatRowCaseId:null,formatPainterStyle:null,formatPainterSource:null,formatToolbarInteraction:false,defaultFormats:{},defaultFormat:{...INITIAL_FORMAT},quickFormatColor:'#f56c6c',casesLoadSerial:0,statsLoadSerial:0,summaryLoadSerial:0,columnsLoadSerial:0,requirements:[],requirementScope:null,editingRequirement:null,requirementCreating:false,requirementPendingFiles:[],backupPage:false,backups:[],selectedBackup:null};
 let draggedVersion=null;
 let draggedProject=null;
 let versionJustDragged=false;
@@ -203,6 +203,15 @@ function closeModal(id){
   $(id).classList.remove('active');
 }
 
+function clearRequirementScope(){
+  state.editingRequirement=null;
+  state.requirementCreating=false;
+  state.requirementPendingFiles=[];
+  state.requirements=[];
+  state.requirementScope=null;
+  $('#requirement-modal')?.classList.remove('active');
+}
+
 async function doLogin(){
   try{
     const res=await api('/login',{method:'POST',body:JSON.stringify({username:$('#login-username').value,password:$('#login-password').value})});
@@ -264,6 +273,28 @@ async function initApp(){
 
 async function loadProjects(){
   const res=await api('/api/projects');state.projects=res.data||[];
+}
+
+function requirementRecordHasContent(record){
+  if(!record)return false;
+  const raw=String(record.content||'');
+  const visibleText=raw.replace(/<[^>]*>/g,' ').replace(/&nbsp;/gi,' ').trim();
+  return Boolean(
+    visibleText
+    || /<(?:img|table)\b/i.test(raw)
+    || (record.images||[]).length
+    || (record.files||[]).length
+    || (Array.isArray(record.table_data)&&record.table_data.length)
+  );
+}
+
+function updateRequirementButtonState(){
+  const button=$('#btn-requirements');
+  if(!button)return;
+  const hasContent=Boolean(state.currentVersion?.has_requirement_content)
+    ||(state.requirements||[]).some(requirementRecordHasContent);
+  button.classList.toggle('has-content',hasContent);
+  button.title=hasContent?'查看当前版本需求记录（已有内容）':'查看当前版本需求记录（暂无内容）';
 }
 
 function renderProjects(){
@@ -396,10 +427,13 @@ async function toggleProject(id){
   }
   if(switchingProject)saveViewAnchor();
   if(switchingProject){
+    clearRequirementScope();
     state.currentProject=project;
     state.currentVersion=null;
     state.columns=[];state.cases=[];state.merges=[];state.total=0;state.page=1;
-    state.caseClipboard=null;state.casePasteTargetId=null;
+    updateRequirementButtonState();
+    // 跨项目/版本复制需要保留剪贴板；只清除当前版本的粘贴目标。
+    state.casePasteTargetId=null;
     state.quickAddRow=false;state.quickInsertTarget=null;state.mergeMode=false;state.mergeAnchor=null;state.selectedMerge=null;
     $('#current-version-name').textContent='';
     $('#stats-bar').innerHTML='<span>共 0 条</span>';
@@ -418,16 +452,35 @@ async function selectVersion(id,projectId=null,restoreState=null){
     const saved=await saveQuickRows({silent:true});
     if(!saved)return;
   }
+  // 切换版本前先提交当前正在编辑的单元格，避免重绘时丢失最后一次输入。
+  if(state.inlineEditing&&!state.inlineEditing.finished&&state.inlineEditing.editor?.isConnected){
+    await commitInlineCellEdit(state.inlineEditing,false);
+  }
   saveViewAnchor();
   const targetProjectId=projectId??state.currentProject?.id;
   const project=state.projects.find(item=>item.id===targetProjectId);
   if(!project)return;
+  // 需求编辑器绑定的是具体版本。切换版本后不能继续使用旧版本的需求 ID，
+  // 否则粘贴图片会把已删除或不属于当前版本的 ID 提交到上传接口。
+  clearRequirementScope();
   state.currentProject=project;
-  state.caseClipboard=null;state.casePasteTargetId=null;
+  // 切换版本后仍保留“复制选中用例”的来源，便于从 1.2.0 切到 1.2.1 粘贴。
+  state.casePasteTargetId=null;
   const versions=state.versions[targetProjectId]||[];
   // 版本 ID 在全库唯一，但请求必须同时使用它所属的项目 ID，防止
   // 切换项目过程中残留旧项目状态，生成 /projects/A/versions/B 的错误地址。
   state.currentVersion=versions.find(v=>Number(v.id)===Number(id)&&Number(v.project_id)===Number(targetProjectId));
+  const summaryButton=$('#btn-summary');
+  if(summaryButton){
+    summaryButton.disabled=!state.currentVersion;
+    summaryButton.classList.remove('summary-ready','summary-incomplete');
+    summaryButton.title=state.currentVersion?'正在读取执行总结':'请先选择版本';
+  }
+  // 版本切换的瞬间就清掉旧版本缓存和表格，禁止用户在新请求完成前
+  // 双击旧行打开编辑窗口，把单电池数据带到双电池版本。
+  state.cases=[];state.merges=[];state.total=0;
+  state.pageSizeAuto=true;
+  updateRequirementButtonState();
   activateFormatScope();
   const canRestore=restoreState
     &&Number(restoreState.projectId)===Number(targetProjectId)
@@ -441,6 +494,7 @@ async function selectVersion(id,projectId=null,restoreState=null){
   state.mergeMode=false;state.mergeAnchor=null;state.selectedMerge=null;
   const searchInput=$('#search-input');if(searchInput)searchInput.value=state.keyword;
   updateStatusFilterUI();
+  renderTable();renderPagination();
   if(!state.currentVersion)return;
   renderCurrentVersionName();
   await Promise.all([loadColumns(),loadCases(),loadStats()]);
@@ -452,6 +506,7 @@ async function selectVersion(id,projectId=null,restoreState=null){
   renderProjects();
   $('#current-project-name').textContent=project.name;
   renderCurrentVersionName();
+  updateRequirementButtonState();
 }
 
 function showVersionContextMenu(event,projectId,versionId){
@@ -527,6 +582,12 @@ async function loadRequirementsForScope(){
   if(!scope)return;
   const res=await api(`/api/projects/${scope.projectId}/versions/${scope.versionId}/requirements`);
   state.requirements=res.data||[];
+  if(state.currentVersion
+    &&Number(state.currentVersion.id)===Number(scope.versionId)
+    &&Number(state.currentVersion.project_id)===Number(scope.projectId)){
+    state.currentVersion.has_requirement_content=state.requirements.some(requirementRecordHasContent);
+  }
+  updateRequirementButtonState();
 }
 
 function requirementTableHtml(rows,editable=false){
@@ -542,7 +603,7 @@ function requirementTableHtml(rows,editable=false){
 function sanitizeRequirementHtml(value){
   const template=document.createElement('template');
   template.innerHTML=(value??'').toString();
-  const allowed=new Set(['BR','B','STRONG','I','EM','U','S','STRIKE','DEL','P','DIV','SPAN','UL','OL','LI','TABLE','THEAD','TBODY','TFOOT','TR','TH','TD','IMG']);
+  const allowed=new Set(['BR','B','STRONG','I','EM','U','S','STRIKE','DEL','P','DIV','SPAN','UL','OL','LI','TABLE','THEAD','TBODY','TFOOT','TR','TH','TD','IMG','A']);
   const walker=document.createTreeWalker(template.content,NodeFilter.SHOW_ELEMENT);
   const elements=[];let node;
   while(node=walker.nextNode())elements.push(node);
@@ -554,8 +615,10 @@ function sanitizeRequirementHtml(value){
       return;
     }
     Array.from(element.attributes).forEach(attribute=>{
-      const keep=attribute.name==='class'&&attribute.value==='rich-content-image'
+      const keep=attribute.name==='class'&&(attribute.value==='rich-content-image'||attribute.value==='requirement-file-link')
         ||attribute.name==='data-requirement-image-id'
+        ||attribute.name==='data-requirement-file-id'
+        ||element.tagName==='A'&&(attribute.name==='href'||attribute.name==='download')
         ||attribute.name==='contenteditable'&&element.tagName==='TD'
         ||attribute.name==='colspan'||attribute.name==='rowspan';
       if(!keep)element.removeAttribute(attribute.name);
@@ -566,6 +629,17 @@ function sanitizeRequirementHtml(value){
       element.setAttribute('src',`/api/requirement-images/${imageId}/content`);
       element.setAttribute('alt','图片');
       element.className='rich-content-image';
+    }else if(element.tagName==='A'){
+      const fileId=Number(element.getAttribute('data-requirement-file-id'));
+      if(!Number.isInteger(fileId)||fileId<=0){
+        const parent=element.parentNode;
+        while(element.firstChild)parent?.insertBefore(element.firstChild,element);
+        element.remove();
+        return;
+      }
+      element.setAttribute('href',`/api/requirement-files/${fileId}/content?download=1`);
+      element.setAttribute('download','');
+      element.className='requirement-file-link';
     }
   });
   return template.innerHTML;
@@ -580,19 +654,45 @@ function requirementImageMarkup(images){
   return (images||[]).map(image=>`<p><img class="rich-content-image" data-requirement-image-id="${Number(image.id)}" src="${escapeHtml(image.content_url||`/api/requirement-images/${image.id}/content`)}" alt="图片"></p>`).join('');
 }
 
+function formatRequirementFileSize(bytes){
+  const value=Number(bytes)||0;
+  if(value<1024)return `${value} B`;
+  if(value<1024*1024)return `${(value/1024).toFixed(1)} KB`;
+  if(value<1024*1024*1024)return `${(value/1024/1024).toFixed(1)} MB`;
+  return `${(value/1024/1024/1024).toFixed(2)} GB`;
+}
+
+function requirementFileMarkup(files){
+  return (files||[]).map(file=>{
+    const id=Number(file.id);if(!Number.isInteger(id)||id<=0)return '';
+    const name=escapeHtml(file.filename||'需求文件');
+    const size=escapeHtml(formatRequirementFileSize(file.file_size));
+    return `<p><a class="requirement-file-link" data-requirement-file-id="${id}" href="${escapeHtml(file.download_url||`/api/requirement-files/${id}/content?download=1`)}" download>${name}</a><span class="requirement-file-size">（${size}）</span></p>`;
+  }).join('');
+}
+
 function requirementContentHtml(record){
   if(!record)return '';
   let content=record.content||'';
   // 兼容改版前的表格/图片记录：第一次编辑时转换成备忘录正文，不丢旧数据。
   if(!content&&record.record_type==='table')content=requirementTableContentHtml(record.table_data||[]);
   if(!content&&record.images?.length)content=requirementImageMarkup(record.images);
-  return sanitizeRequirementHtml(content);
+  content=sanitizeRequirementHtml(content);
+  const existingFileIds=requirementFileIdsFromHtml(content);
+  const missingFiles=(record.files||[]).filter(file=>!existingFileIds.has(Number(file.id)));
+  return content+requirementFileMarkup(missingFiles);
 }
 
 function requirementImageIdsFromHtml(html){
   const template=document.createElement('template');template.innerHTML=html||'';
   return new Set(Array.from(template.content.querySelectorAll('img[data-requirement-image-id]'))
     .map(image=>Number(image.dataset.requirementImageId)).filter(id=>Number.isInteger(id)&&id>0));
+}
+
+function requirementFileIdsFromHtml(html){
+  const template=document.createElement('template');template.innerHTML=html||'';
+  return new Set(Array.from(template.content.querySelectorAll('[data-requirement-file-id]'))
+    .map(file=>Number(file.dataset.requirementFileId)).filter(id=>Number.isInteger(id)&&id>0));
 }
 
 function collectRequirementTable(){
@@ -638,7 +738,7 @@ function renderRequirementModal(){
   body.innerHTML=`<div class="requirement-scope-tip">当前版本：${escapeHtml(state.requirementScope?.versionName||'')}</div>
     <div class="requirement-toolbar"><strong>需求记录列表</strong>${canWrite?'<button type="button" class="success" onclick="newRequirement()">新建需求记录</button>':''}</div>
     <div id="requirement-list"></div>
-    ${canWrite&&record?`<div class="requirement-editor"><div class="requirement-editor-heading"><h4>编辑需求正文</h4><span class="editor-tip">正文支持文字、表格和 Ctrl+V 粘贴图片</span></div><label>需求标题<input id="requirement-title-input" value="${escapeHtml(record.title||'')}" placeholder="请输入需求标题"></label><div class="requirement-memo-toolbar"><button type="button" class="secondary" onclick="insertRequirementTable()">插入表格</button><span>表格单元格可直接输入，图片点击可放大</span></div><div id="requirement-content-editor" class="requirement-content-editor rich-editor" contenteditable="true" role="textbox" aria-label="需求正文" data-placeholder="请输入需求正文">${requirementContentHtml(record)}</div></div>`:canWrite&&state.requirementCreating?`<div class="requirement-editor requirement-title-creator"><h4>新建需求记录</h4><span class="editor-tip">先填写标题，创建后进入正文编辑页面，正文可稍后补充。</span><label>需求标题<input id="new-requirement-title-input" placeholder="请输入需求标题（必填）" autofocus></label><button type="button" onclick="createRequirementFromTitle()">进入正文编辑</button></div>`:''}`;
+    ${canWrite&&record?`<div class="requirement-editor"><div class="requirement-editor-heading"><h4>编辑需求正文</h4><span class="editor-tip">支持文字、表格、Ctrl+V 粘贴图片和任意类型文件</span></div><label>需求标题<input id="requirement-title-input" value="${escapeHtml(record.title||'')}" placeholder="请输入需求标题"></label><div class="requirement-memo-toolbar"><button type="button" class="secondary" onclick="insertRequirementTable()">插入表格</button><button type="button" class="secondary" onclick="document.querySelector('#requirement-file-input')?.click()">添加文件</button><input id="requirement-file-input" type="file" multiple hidden onchange="handleRequirementFileSelection(this.files);this.value=''"/><span>文件会保存在数据库，点击文件名下载</span></div><div id="requirement-content-editor" class="requirement-content-editor rich-editor" contenteditable="true" role="textbox" aria-label="需求正文" data-placeholder="请输入需求正文">${requirementContentHtml(record)}</div></div>`:canWrite&&state.requirementCreating?`<div class="requirement-editor requirement-title-creator"><h4>新建需求记录</h4><span class="editor-tip">先填写标题，创建后进入正文编辑页面，正文可稍后补充。</span><label>需求标题<input id="new-requirement-title-input" placeholder="请输入需求标题（必填）" autofocus></label><button type="button" onclick="createRequirementFromTitle()">进入正文编辑</button></div>`:''}`;
   const saveButton=$('#save-requirement-btn');if(saveButton)saveButton.style.display=canWrite&&record?'':'none';
   renderRequirementList();
 }
@@ -682,8 +782,85 @@ async function uploadRequirementImages(id,files){
   const form=new FormData();files.forEach(file=>form.append('images',file));
   const response=await fetch(`/api/requirements/${id}/images`,{method:'POST',body:form});
   const result=await response.json().catch(()=>({}));
+  if(response.status===404){
+    // 浏览器页面可能在需求被删除、数据库恢复或切换版本后仍保留旧记录。
+    // 清掉旧编辑对象并重新读取当前版本，避免后续粘贴反复请求同一个失效 ID。
+    const scope=state.requirementScope;
+    state.editingRequirement=null;
+    if(scope){
+      try{await loadRequirementsForScope();renderRequirementModal();}catch(err){console.warn('刷新需求记录失败',err);}
+    }
+    throw new Error('需求记录已不存在，请重新打开当前版本的需求记录');
+  }
   if(!response.ok)throw new Error(result.message||'需求图片上传失败');
   return result.data||[];
+}
+
+async function uploadRequirementFiles(id,files){
+  if(!files.length)return [];
+  const form=new FormData();files.forEach(file=>form.append('files',file));
+  const response=await fetch(`/api/requirements/${id}/files`,{method:'POST',body:form});
+  const result=await response.json().catch(()=>({}));
+  if(!response.ok)throw new Error(result.message||'需求文件上传失败');
+  return result.data||[];
+}
+
+function insertRequirementFileAtCaret(target,file,selectionRange=null){
+  if(!target?.isContentEditable||!file?.id)return false;
+  target.focus();
+  const selection=window.getSelection();selection.removeAllRanges();
+  if(selectionRange&&target.contains(selectionRange.commonAncestorContainer))selection.addRange(selectionRange);
+  else{const range=document.createRange();range.selectNodeContents(target);range.collapse(false);selection.addRange(range);}
+  const range=selection.getRangeAt(0);const link=document.createElement('a');
+  link.className='requirement-file-link';
+  link.dataset.requirementFileId=String(file.id);
+  link.href=file.download_url||`/api/requirement-files/${file.id}/content?download=1`;
+  link.download='';link.textContent=file.filename||'需求文件';
+  range.deleteContents();range.insertNode(link);
+  const spacer=document.createTextNode(' ');link.after(spacer);
+  const caret=document.createRange();caret.setStartAfter(spacer);caret.collapse(true);
+  selection.removeAllRanges();selection.addRange(caret);
+  target.dispatchEvent(new Event('input',{bubbles:true}));
+  return true;
+}
+
+async function handlePastedRequirementFiles(files,target,selectionRange){
+  const requirementId=state.editingRequirement?.id;
+  const richTarget=target?.isContentEditable?target:target?.closest?.('[contenteditable="true"]');
+  if(!requirementId||!richTarget||!files.length)return;
+  const imageFiles=files.filter(isImageFile);
+  const ordinaryFiles=files.filter(file=>!isImageFile(file));
+  try{
+    let inserted=0;
+    if(imageFiles.length){
+      const uploadedImages=await uploadRequirementImages(requirementId,imageFiles);
+      for(const image of uploadedImages){
+        insertImageAtCaret(richTarget,image.content_url||`/api/requirement-images/${image.id}/content`,image.id,null,selectionRange,'data-requirement-image-id');
+        selectionRange=captureRichSelection(richTarget);inserted+=1;
+        const images=state.editingRequirement.images||[];
+        if(!images.some(item=>Number(item.id)===Number(image.id)))images.push(image);
+        state.editingRequirement.images=images;
+      }
+    }
+    if(ordinaryFiles.length){
+      const uploadedFiles=await uploadRequirementFiles(requirementId,ordinaryFiles);
+      for(const file of uploadedFiles){
+        insertRequirementFileAtCaret(richTarget,file,selectionRange);
+        selectionRange=captureRichSelection(richTarget);inserted+=1;
+        const savedFiles=state.editingRequirement.files||[];
+        if(!savedFiles.some(item=>Number(item.id)===Number(file.id)))savedFiles.push(file);
+        state.editingRequirement.files=savedFiles;
+      }
+    }
+    if(inserted)showToast(`已粘贴 ${inserted} 个需求附件`);
+  }catch(err){showToast(err.message,'error');}
+}
+
+async function handleRequirementFileSelection(fileList){
+  const files=Array.from(fileList||[]);
+  const editor=$('#requirement-content-editor');
+  if(!files.length||!editor)return;
+  await handlePastedRequirementFiles(files,editor,captureRichSelection(editor));
 }
 
 async function saveRequirement(){
@@ -694,11 +871,14 @@ async function saveRequirement(){
   if(!editor||!state.editingRequirement)return;
   const content=sanitizeRequirementHtml(editor.innerHTML);
   const currentImageIds=requirementImageIdsFromHtml(content);
+  const currentFileIds=requirementFileIdsFromHtml(content);
   const previousImageIds=new Set((state.editingRequirement.images||[]).map(image=>Number(image.id)));
+  const previousFileIds=new Set((state.editingRequirement.files||[]).map(file=>Number(file.id)));
   const payload={title,record_type:'memo',content,table_data:[]};
   try{
     const result=await api(`/api/requirements/${state.editingRequirement.id}`,{method:'PUT',body:JSON.stringify(payload)});
     for(const imageId of previousImageIds){if(!currentImageIds.has(imageId))await api(`/api/requirement-images/${imageId}`,{method:'DELETE'});}
+    for(const fileId of previousFileIds){if(!currentFileIds.has(fileId))await api(`/api/requirement-files/${fileId}`,{method:'DELETE'});}
     state.editingRequirement=result.data;
     await loadRequirementsForScope();
     state.editingRequirement=null;renderRequirementModal();showToast('需求记录保存成功');
@@ -801,7 +981,12 @@ function renderCurrentVersionName(){
 
 async function loadColumns(){
   if(!state.currentProject||!state.currentVersion){state.columns=[];return;}
-  const res=await api(`/api/projects/${state.currentProject.id}/versions/${state.currentVersion.id}/columns`);
+  const loadSerial=++state.columnsLoadSerial;
+  const projectId=state.currentProject.id;
+  const versionId=state.currentVersion.id;
+  const res=await api(`/api/projects/${projectId}/versions/${versionId}/columns`);
+  // 切换版本很快时，旧版本的列请求可能晚于新版本返回，不能覆盖当前列配置。
+  if(loadSerial!==state.columnsLoadSerial||state.currentProject?.id!==projectId||state.currentVersion?.id!==versionId)return;
   state.columns=(res.data||[]).sort(columnSortCompare).map(column=>{
     const pending=state.pendingColumnWidths[Number(column.id)];
     return pending===undefined?column:{...column,width:pending};
@@ -850,6 +1035,13 @@ function updateAggregateColumnHeaders(){
   });
 }
 
+function adaptivePageSize(total){
+  const count=Number(total)||0;
+  if(count<=100)return 100;
+  if(count<=200)return 200;
+  return 300;
+}
+
 async function loadCases(){
   if(!state.currentVersion)return;
   // 快速新增行属于当前版本的临时编辑区。搜索、分页、刷新或切换版本
@@ -872,7 +1064,19 @@ async function loadCases(){
   // 状态更新、筛选和刷新可能同时发起请求；只接受最后一次请求，
   // 防止较早返回的旧筛选结果覆盖当前页面。
   if(loadSerial!==state.casesLoadSerial||state.currentProject?.id!==projectId||state.currentVersion?.id!==versionId)return;
-  state.cases=res.data.cases||[];state.total=res.data.total||0;
+  const total=Number(res.data.total)||0;
+  if(state.pageSizeAuto){
+    // 自动分页从 100 起步：99/100 条选 100，超过 100 条切到 200，
+    // 超过 200 条切到 300；用户手动选择后不再覆盖其选择。
+    const adaptiveSize=adaptivePageSize(total);
+    if(state.pageSize!==adaptiveSize){
+      state.pageSize=adaptiveSize;
+      const totalPages=Math.max(1,Math.ceil(total/state.pageSize));
+      if(state.page>totalPages)state.page=totalPages;
+      return loadCases();
+    }
+  }
+  state.cases=res.data.cases||[];state.total=total;
   if(res.data.columns)state.columns=applyPendingColumnWidths(res.data.columns).sort(columnSortCompare);
   state.merges=res.data.merges||[];renderTable();renderPagination();
   scheduleSaveViewAnchor();
@@ -917,21 +1121,35 @@ async function refreshCurrentVersionCases(){
 
 async function loadSummary(){
   if(!state.currentVersion)return;
+  const requestSerial=++state.summaryLoadSerial;
+  const projectId=state.currentProject?.id;
+  const versionId=state.currentVersion.id;
   try{
     const fieldKey=state.summaryFieldKey||'remark';
-    const res=await api(`/api/projects/${state.currentProject.id}/versions/${state.currentVersion.id}/summary?field_key=${encodeURIComponent(fieldKey)}`);
+    const res=await api(`/api/projects/${projectId}/versions/${versionId}/summary?field_key=${encodeURIComponent(fieldKey)}`);
     const d=res.data;
+    // 总结请求可能在用户连续点击或切换版本时交错返回，旧响应不能覆盖最新结果。
+    if(requestSerial!==state.summaryLoadSerial||Number(state.currentProject?.id)!==Number(projectId)||Number(state.currentVersion?.id)!==Number(versionId))return null;
     state.summaryFieldKey=d.summary_field_key||fieldKey;
     const btn=$('#btn-summary');
-    btn.disabled=!d.can_summarize;
+    // 未完成时仍允许查看当前进度，只用灰色表示“尚未全部完成”；
+    // 全部完成后切换为绿色，不再通过 disabled 阻断查看。
+    btn.disabled=false;
+    btn.classList.toggle('summary-ready',Boolean(d.can_summarize));
+    btn.classList.toggle('summary-incomplete',!d.can_summarize);
+    btn.title=d.can_summarize?'查看执行总结（已全部完成）':'查看执行总结（当前仍有未完成用例）';
     btn.dataset.summary=JSON.stringify(d);
-  }catch(err){console.error(err);}
+    return d;
+  }catch(err){
+    if(requestSerial===state.summaryLoadSerial)console.error(err);
+    return null;
+  }
 }
 
 function renderSummaryModal(d){
   const btn=$('#btn-summary');
-  if(btn.disabled)return;
   const body=$('#summary-body');
+  const customSummaryLines=value=>String(value??'').replace(/\r\n/g,'\n').replace(/\r/g,'\n').split('\n').map(line=>line.trim()).filter(Boolean);
   const renderProblems=(title,items)=>`
     <div class="summary-section">
       <h4>${title}（${items.length}）</h4>
@@ -944,14 +1162,33 @@ function renderSummaryModal(d){
       }).join('')+'</ol>':'<p class="empty">无</p>'}
     </div>`;
   const fields=(d.summary_fields||state.columns||[]).map(field=>`<option value="${escapeHtml(field.key)}" ${field.key===state.summaryFieldKey?'selected':''}>${escapeHtml(field.name)}</option>`).join('');
+  const customSections=d.custom_sections||[];
+  const customSectionsHtml=`
+    <div class="summary-custom-editor">
+      <div class="summary-custom-heading"><strong>自定义总结</strong><span>可填写“风险”“遗留问题”等标题和内容，保存后会保留在当前版本总结中。</span></div>
+      ${customSections.length?customSections.map(section=>`<div class="summary-custom-item" data-summary-section-id="${Number(section.id)}">
+        <div class="summary-custom-fields"><input class="summary-custom-title" value="${escapeHtml(section.title||'自定义总结')}" placeholder="总结标题，例如：风险"><textarea class="summary-custom-content-input" rows="3" placeholder="每行填写一条内容，保存后会自动编号">${escapeHtml(section.content||'')}</textarea></div>
+        <div class="summary-custom-actions"><button type="button" class="secondary summary-custom-save">保存</button><button type="button" class="danger summary-custom-delete">删除</button></div>
+      </div>`).join(''):'<p class="empty summary-custom-empty">暂无自定义总结项</p>'}
+      <button type="button" class="secondary" id="summary-custom-add">新增自定义总结</button>
+    </div>`;
+  const renderCustomSections=sections=>sections.map(section=>{
+    const lines=customSummaryLines(section.content);
+    return `<div class="summary-section summary-custom-result">
+      <h4>${escapeHtml(section.title||'自定义总结')}（${lines.length}）</h4>
+      ${lines.length?'<ol>'+lines.map(line=>`<li>${escapeHtml(line)}</li>`).join('')+'</ol>':'<p class="empty">无</p>'}
+    </div>`;
+  }).join('');
   body.innerHTML=`
     <div class="summary-options">
       <label>总结字段 <select id="summary-field-select">${fields}</select></label>
       <label class="summary-image-toggle"><input type="checkbox" id="summary-show-images" ${state.summaryShowImages?'checked':''}>显示图片</label>
       <span class="summary-option-tip">默认不显示图片${d.excluded_strikethrough?`；已排除标题带删除线的 ${d.excluded_strikethrough} 条用例`:''}</span>
+      ${d.can_summarize?'':'<span class="summary-incomplete-tip">当前还有未完成用例，以下为当前执行进度</span>'}
       <button type="button" class="secondary" id="summary-export-html">导出 HTML</button>
       <button type="button" class="secondary" id="summary-export-image">导出图片</button>
     </div>
+    ${customSectionsHtml}
     <div class="summary-cards">
       <div class="summary-card"><div class="summary-num">${d.total}</div><div>总用例</div></div>
       <div class="summary-card"><div class="summary-num">${d.completed??d.executed??0}</div><div>完成</div></div>
@@ -965,12 +1202,45 @@ function renderSummaryModal(d){
     ${renderProblems('失败问题',d.fail_reasons||[])}
     ${renderProblems('阻塞问题',d.block_reasons||[])}
     ${renderProblems('跳过问题',d.skip_reasons||[])}
+    ${renderCustomSections(customSections)}
   `;
+  const rerenderLatestSummary=async()=>{
+    const next=await loadSummary();
+    if(next)renderSummaryModal(next);
+  };
+  $('#summary-custom-add')?.addEventListener('click',async()=>{
+    const title=prompt('请输入自定义总结标题：','风险');
+    if(title===null||!title.trim())return;
+    try{
+      await api(`/api/projects/${state.currentProject.id}/versions/${state.currentVersion.id}/summary-sections`,{method:'POST',body:JSON.stringify({title:title.trim(),content:''})});
+      await rerenderLatestSummary();
+      showToast('自定义总结项已添加');
+    }catch(err){showToast(err.message,'error');}
+  });
+  $$('.summary-custom-item').forEach(item=>{
+    const sectionId=Number(item.dataset.summarySectionId);
+    item.querySelector('.summary-custom-save')?.addEventListener('click',async()=>{
+      const title=item.querySelector('.summary-custom-title')?.value.trim()||'';
+      const content=item.querySelector('.summary-custom-content-input')?.value||'';
+      if(!title){showToast('总结标题不能为空','error');return;}
+      try{
+        await api(`/api/summary-sections/${sectionId}`,{method:'PUT',body:JSON.stringify({title,content})});
+        await rerenderLatestSummary();
+        showToast('自定义总结已保存');
+      }catch(err){showToast(err.message,'error');}
+    });
+    item.querySelector('.summary-custom-delete')?.addEventListener('click',async()=>{
+      if(!confirm('确定删除这条自定义总结吗？'))return;
+      try{
+        await api(`/api/summary-sections/${sectionId}`,{method:'DELETE'});
+        await rerenderLatestSummary();
+        showToast('自定义总结已删除');
+      }catch(err){showToast(err.message,'error');}
+    });
+  });
   $('#summary-field-select')?.addEventListener('change',async event=>{
     state.summaryFieldKey=event.target.value;
-    await loadSummary(state.summaryFieldKey);
-    const next=JSON.parse($('#btn-summary').dataset.summary||'{}');
-    renderSummaryModal(next);
+    await rerenderLatestSummary();
   });
   $('#summary-show-images')?.addEventListener('change',event=>{
     state.summaryShowImages=event.target.checked;
@@ -980,11 +1250,16 @@ function renderSummaryModal(d){
   $('#summary-export-image')?.addEventListener('click',()=>downloadSummary('png'));
 }
 
-function openSummaryModal(){
-  const btn=$('#btn-summary');
-  if(btn.disabled)return;
-  renderSummaryModal(JSON.parse(btn.dataset.summary||'{}'));
-  openModal('#summary-modal');
+async function openSummaryModal(){
+  if(!state.currentProject||!state.currentVersion){showToast('请先选择项目和版本','error');return;}
+  try{
+    // 不使用按钮上一次打开时缓存的总结；备注等字段可能刚刚保存，
+    // 每次点击都从后端重新读取当前版本的最新数据。
+    const summary=await loadSummary();
+    if(!summary){showToast('总结数据刷新失败，请稍后重试','error');return;}
+    renderSummaryModal(summary);
+    openModal('#summary-modal');
+  }catch(err){showToast(err.message,'error');}
 }
 
 function bindRowHeightResize(){
@@ -1029,6 +1304,7 @@ function renderTable(){
   const showSelection=state.editMode&&hasVersion;
   if(!hasVersion){
     thead.innerHTML='';
+    tbody.removeEventListener('contextmenu',showEmptyCaseContextMenu);
     tbody.innerHTML='<tr><td class="empty-state no-version-state">该项目暂无版本，请先新建版本</td></tr>';
     updateSelectedCaseCount();
     updateExportButton();
@@ -1044,8 +1320,13 @@ function renderTable(){
   thead.innerHTML=`<tr>${showSelection?'<th class="select-header" style="width:44px"><input type="checkbox" id="select-all-cases" title="全选当前页" onchange="toggleAllCases(this.checked)"></th>':''}${ths}${showActions?renderActionsHeader():''}</tr>`;
   bindColumnContextMenu();
   tbody.innerHTML='';
+  tbody.removeEventListener('contextmenu',showEmptyCaseContextMenu);
   if(!state.cases.length){
     tbody.innerHTML=`<tr><td colspan="${cols.length+(showActions?1:0)+(showSelection?1:0)}" class="empty-state">暂无数据</td></tr>`;
+    // 目标版本为空时没有用例行可右键，允许在空白区域直接把剪贴板内容追加到末尾。
+    if(state.editMode&&state.caseClipboard?.caseIds?.length){
+      tbody.addEventListener('contextmenu',showEmptyCaseContextMenu);
+    }
     // 批量删除最后一页/全部用例后没有复选框可供统计，仍需主动清零按钮文案，
     // 否则会残留“批量删除（85）”这样的旧数量。
     updateSelectedCaseCount();
@@ -1127,7 +1408,14 @@ function captureSelectedCasesToClipboard(action){
   if(!caseIds.length){showToast(`请先勾选要${action==='cut'?'剪切':'复制'}的用例`,'error');return;}
   const scope=activeVersionScope();
   if(!scope){showToast('请先选择当前版本','error');return;}
-  state.caseClipboard={action,caseIds,projectId:scope.projectId,versionId:scope.versionId};
+  state.caseClipboard={
+    action,
+    caseIds,
+    projectId:scope.projectId,
+    versionId:scope.versionId,
+    sourceProjectId:scope.projectId,
+    sourceVersionId:scope.versionId,
+  };
   updateCaseClipboardUI();
   showToast(`已${action==='cut'?'剪切':'复制'} ${caseIds.length} 条用例，请点击首列目标行后粘贴`);
 }
@@ -1137,16 +1425,28 @@ async function pasteCasesFromClipboard(){
   const scope=activeVersionScope();
   const targetId=Number(state.casePasteTargetId)||0;
   if(!clipboard?.caseIds?.length){showToast('请先复制或剪切用例','error');return;}
-  if(!scope||Number(clipboard.projectId)!==scope.projectId||Number(clipboard.versionId)!==scope.versionId){
-    showToast('只能在当前版本内粘贴用例，请重新复制或剪切','error');return;
+  if(!scope){showToast('请先选择目标版本','error');return;}
+  const sourceProjectId=Number(clipboard.sourceProjectId??clipboard.projectId);
+  const sourceVersionId=Number(clipboard.sourceVersionId??clipboard.versionId);
+  const sameVersion=sourceProjectId===scope?.projectId&&sourceVersionId===scope?.versionId;
+  if(clipboard.action==='cut'&&!sameVersion){
+    showToast('剪切只支持当前版本，跨版本请使用复制','error');return;
   }
-  if(!targetId){showToast('请先点击用例编号列选择粘贴目标行','error');return;}
-  if(clipboard.caseIds.includes(targetId)){showToast('粘贴目标行不能是选中的用例','error');return;}
+  if(targetId&&clipboard.caseIds.includes(targetId)){
+    showToast('粘贴目标行不能是选中的用例','error');return;
+  }
   state.caseClipboardBusy=true;updateCaseClipboardUI();
   try{
     const result=await api(`/api/projects/${scope.projectId}/versions/${scope.versionId}/cases/clipboard`,{
       method:'POST',
-      body:JSON.stringify({action:clipboard.action,case_ids:clipboard.caseIds,target_case_id:targetId,target_position:'above'}),
+      body:JSON.stringify({
+        action:clipboard.action,
+        case_ids:clipboard.caseIds,
+        source_project_id:sourceProjectId,
+        source_version_id:sourceVersionId,
+        target_case_id:targetId||null,
+        target_position:targetId?'above':'bottom',
+      }),
     });
     const count=result.data?.count||clipboard.caseIds.length;
     if(clipboard.action==='cut')state.caseClipboard=null;
@@ -1155,6 +1455,26 @@ async function pasteCasesFromClipboard(){
     showToast(`已${clipboard.action==='cut'?'剪切':'复制'}粘贴 ${count} 条用例`);
   }catch(err){showToast(err.message,'error');}
   finally{state.caseClipboardBusy=false;updateCaseClipboardUI();}
+}
+
+function showEmptyCaseContextMenu(e){
+  if(!state.editMode||!state.currentVersion||!state.caseClipboard?.caseIds?.length)return;
+  e.preventDefault();
+  state.casePasteTargetId=null;
+  removeContextMenu();
+  const menu=document.createElement('div');
+  menu.id='row-context-menu';menu.className='context-menu';
+  const count=state.caseClipboard.caseIds.length;
+  menu.innerHTML=`<div data-clipboard-action="paste">粘贴用例（追加 ${count} 条）</div>`;
+  menu.querySelector('[data-clipboard-action="paste"]').addEventListener('click',async event=>{
+    event.stopPropagation();
+    removeContextMenu();
+    await pasteCasesFromClipboard();
+  });
+  document.body.appendChild(menu);
+  menu.style.left=`${Math.max(window.scrollX+8,Math.min(e.pageX,window.scrollX+window.innerWidth-menu.offsetWidth-8))}px`;
+  menu.style.top=`${Math.max(window.scrollY+8,Math.min(e.pageY,window.scrollY+window.innerHeight-menu.offsetHeight-8))}px`;
+  document.addEventListener('click',removeContextMenu,{once:true});
 }
 
 function updateExportButton(){
@@ -1303,6 +1623,13 @@ function activeVersionScope(){
   return {projectId:Number(version.project_id),versionId:Number(version.id)};
 }
 
+function isCurrentVersionCase(tc){
+  const scope=activeVersionScope();
+  return Boolean(scope&&tc
+    &&Number(tc.project_id)===scope.projectId
+    &&Number(tc.version_id)===scope.versionId);
+}
+
 function columnTextAlign(c){return ['left','center','right'].includes(c?.text_align)?c.text_align:'left';}
 function priorityMode(column){return column?.priority_mode==='levels'?'levels':'codes';}
 function priorityCode(value){
@@ -1315,10 +1642,14 @@ function priorityDisplayValue(value,column){
 }
 function priorityOptionsHtml(column,value){
   const mode=priorityMode(column);
+  const raw=(value??'').toString().trim();
   const selected=priorityDisplayValue(value,column);
-  return (PRIORITY_OPTIONS[mode]||PRIORITY_OPTIONS.codes).map(option=>
+  const options=(PRIORITY_OPTIONS[mode]||PRIORITY_OPTIONS.codes).map(option=>
     `<option value="${escapeHtml(option)}" ${selected===option?'selected':''}>${escapeHtml(option)}</option>`
   ).join('');
+  // 历史数据可能没有优先级。编辑模式不能把空值误显示成浏览器默认的第一项 P0，
+  // 否则用户会误以为数据库已经保存了优先级；新增行会明确传入默认 P0。
+  return raw?options:`<option value="" selected>未设置</option>${options}`;
 }
 function getCaseColumnValue(tc,col){
   if(!tc||!col)return '';
@@ -1334,13 +1665,22 @@ function renderMergedContinuationCell(c,tc){
   return `<td data-key="${escapeHtml(c.key)}" data-case="${tc.id}" class="merged-cell merge-continuation ${state.mergeMode?'merge-selectable ':''}${selected?'merge-anchor ':''}" style="text-align:${columnTextAlign(c)};vertical-align:middle"${selectAttr} title=""></td>`;
 }
 
-function getMergedCellValue(c,merge){
-  const values=(merge.case_ids||[]).map(caseId=>{
+function getMergedCellValue(c,merge,displayOnly=false){
+  let values=(merge.case_ids||[]).map(caseId=>{
     const member=state.cases.find(item=>item.id===caseId);
     if(member)return getCaseColumnValue(member,c);
     return merge.values?.[String(caseId)]??merge.values?.[caseId]??'';
   }).filter(value=>value!==null&&value!==undefined&&String(value).trim()!=='');
   if(!values.length)return '';
+  if(displayOnly){
+    const seen=new Set();
+    values=values.filter(value=>{
+      const identity=isRichTextValue(value)?String(value):String(value).trim();
+      if(seen.has(identity))return false;
+      seen.add(identity);
+      return true;
+    });
+  }
   // 纯文本使用换行；混合富文本时，先转义普通文本再插入换行，避免把
   // 用户输入的 <、> 当成 HTML，同时保留图片和删除线等已有富文本。
   if(values.some(value=>isRichTextValue(value))){
@@ -1412,7 +1752,7 @@ function renderCell(c,tc,pageIds=[],ignoreMerge=false){
       // 起始行在当前页时则由 rowspan 覆盖当前页内的后续成员行。
       return pageIds.includes(anchorId)?'':renderMergedContinuationCell(c,tc);
     }
-    if(visibleIds.length>1)return renderCellContent(c,tc,visibleIds.length,getMergedCellValue(c,merge));
+    if(visibleIds.length>1)return renderCellContent(c,tc,visibleIds.length,getMergedCellValue(c,merge,true));
   }
   return renderCellContent(c,tc,1);
 }
@@ -1525,7 +1865,7 @@ function renderPagination(){
   updateEditModeUI();
 }
 function changePage(p){const tp=Math.max(1,Math.ceil(state.total/state.pageSize));if(p<1||p>tp)return;state.page=p;loadCases();}
-function changePageSize(s){state.pageSize=parseInt(s);state.page=1;loadCases();}
+function changePageSize(s){state.pageSize=parseInt(s);state.pageSizeAuto=false;state.page=1;loadCases();}
 
 function isRichTextValue(value){return /<(?:img|br|div|p|span|s|strike|del|font|b|strong|i|em|u)\b/i.test((value??'').toString());}
 function normalizeRichEditorValue(value){
@@ -1666,9 +2006,14 @@ function openCellEditorFromDoubleClick(event,td,key,caseId){
   event?.preventDefault();
   event?.stopPropagation();
   clearPendingCellClick();
+  const tc=state.cases.find(item=>Number(item.id)===Number(caseId));
+  if(!isCurrentVersionCase(tc)){
+    showToast('当前版本用例正在刷新，请稍后再试','error');
+    return;
+  }
   const selectedIds=Array.from($$('.case-select:checked')).map(box=>Number(box.value));
   if(selectedIds.includes(Number(caseId))){
-    openCaseModal(state.cases.find(item=>Number(item.id)===Number(caseId))||null);
+    openCaseModal(tc);
     return;
   }
   startInlineEdit(td,key,caseId);
@@ -1771,7 +2116,11 @@ function cancelInlineCellEdit(editing){
 
 function startInlineEdit(td,key,caseId){
   if(!state.editMode)return;
-  const tc=state.cases.find(c=>c.id===caseId);if(!tc)return;
+  const tc=state.cases.find(c=>Number(c.id)===Number(caseId));if(!tc)return;
+  if(!isCurrentVersionCase(tc)){
+    showToast('当前版本用例正在刷新，请稍后再试','error');
+    return;
+  }
   const col=state.columns.find(c=>c.key===key);if(!col)return;
   let valueOverride=null;
   if(state.inlineEditing?.td===td){
@@ -1869,6 +2218,10 @@ async function resetCaseNumbers(){
 }
 
 function openCaseModal(tc=null){
+  if(tc&&!isCurrentVersionCase(tc)){
+    showToast('当前版本用例正在刷新，请稍后再试','error');
+    return;
+  }
   state.editingCase=tc;$('#case-modal-title').textContent=tc?'编辑用例':'新增用例';
   const body=$('#case-form-body');
   // 编辑字段严格跟随列表当前可见列，避免编辑弹窗出现表格中不存在的字段。
@@ -1881,7 +2234,8 @@ function openCaseModal(tc=null){
         ?`<span class="case-form-field status-cleared" data-key="${escapeHtml(c.key)}" title="标题含删除线，保存后仍保持移除">已移除（标题含删除线）</span>`
         :`<select class="case-form-field" data-key="${escapeHtml(c.key)}">${STATUS_LIST.map(s=>`<option value="${escapeHtml(s)}" ${value===s?'selected':''}>${escapeHtml(s)}</option>`).join('')}</select>`;
     }else if(c.key==='priority'){
-      control=`<select class="case-form-field priority-form-select" data-key="${escapeHtml(c.key)}">${priorityOptionsHtml(c,value)}</select>`;
+      // 新增用例默认保存 P0，避免空值在编辑模式下被浏览器误显示成第一项。
+      control=`<select class="case-form-field priority-form-select" data-key="${escapeHtml(c.key)}">${priorityOptionsHtml(c,tc?value:'P0')}</select>`;
     }else{
       control=`<div class="case-form-field rich-editor" data-key="${escapeHtml(c.key)}" data-apply-default-format="${tc?'false':'true'}" contenteditable="true" role="textbox" data-placeholder="可直接输入；选中文字后可使用格式工具">${richTextHtml(value)}</div>`;
     }
@@ -2445,6 +2799,7 @@ function buildQuickInputRow(i,cols){
     const width=Math.max(60,Number(c.width)||120);
     const cellStyle=`style="width:${width}px;min-width:${width}px;max-width:${width}px"`;
     if(c.key==='status')return `<td ${cellStyle}><select id="qa-status-${i}">${STATUS_LIST.map(s=>`<option value="${s}" ${s==='未执行'?'selected':''}>${s}</option>`).join('')}</select></td>`;
+    if(c.key==='priority')return `<td ${cellStyle}><select id="qa-priority-${i}" class="priority-select">${priorityOptionsHtml(c,'P0')}</select></td>`;
     const isLong=c.key==='steps'||c.key==='remark'||c.key==='precondition'||c.key==='expected_result'||!c.is_system;
     return `<td ${cellStyle}>${isLong?`<textarea id="qa-${c.key}-${i}"></textarea>`:`<input id="qa-${c.key}-${i}">`}</td>`;
   }).join('');
@@ -2863,6 +3218,24 @@ function getPastedImageFiles(event){
   });
   return files;
 }
+function getPastedFiles(event){
+  const files=[];const clipboard=event.clipboardData;
+  if(!clipboard)return files;
+  Array.from(clipboard.files||[]).forEach(file=>{if(file)files.push(file);});
+  Array.from(clipboard.items||[]).forEach(item=>{
+    if(item.kind!=='file')return;
+    const file=item.getAsFile?.();if(file)files.push(file);
+  });
+  return files;
+}
+function uniquePastedFiles(files){
+  const seen=new Set();
+  return files.filter(file=>{
+    const key=[file.type||'',file.size||0,file.name||'',file.lastModified||0].join('|');
+    if(seen.has(key))return false;
+    seen.add(key);return true;
+  });
+}
 function uniqueImageFiles(files){
   const seen=new Set();
   return files.filter(file=>{
@@ -2875,7 +3248,7 @@ function uniqueImageFiles(files){
   });
 }
 
-function isRepeatedImagePaste(target,files,html,plainText){
+function isRepeatedFilePaste(target,files,html,plainText){
   const fileSignature=files.map(file=>[file.type||'',file.size||0,file.name||''].join(':')).sort().join(',');
   const signature=`${plainText||''}|${(html||'').slice(0,4000)}|${fileSignature}`;
   const now=Date.now();
@@ -3000,6 +3373,22 @@ async function readClipboardImageFiles(){
   }catch(err){return [];}
   return uniqueImageFiles(files);
 }
+async function readClipboardFiles(){
+  if(!navigator.clipboard?.read)return [];
+  const files=[];
+  try{
+    for(const item of await navigator.clipboard.read()){
+      for(const type of item.types||[]){
+        if(type.startsWith('image/')||type.startsWith('text/'))continue;
+        const blob=await item.getType(type);
+        if(!blob||!blob.size)continue;
+        const extension=(type.split('/')[1]||'bin').replace(/[^a-z0-9.+-]/gi,'')||'bin';
+        files.push(new File([blob],`pasted-file-${Date.now()}-${files.length}.${extension}`,{type}));
+      }
+    }
+  }catch(err){return []}
+  return uniquePastedFiles(files);
+}
 
 function imagePasteColumnKey(target){
   if(target?.id==='requirement-content-editor')return 'requirement';
@@ -3090,18 +3479,27 @@ function setupPasteHandler(){
     // input/textarea 保持浏览器默认粘贴行为；这里只处理富文本编辑器。
     if(!target?.isContentEditable)return;
     let selectionRange=captureRichSelection(target);
-    let files=uniqueImageFiles(getPastedImageFiles(e));
+    let files=uniquePastedFiles(getPastedFiles(e));
     const clipboardTypes=Array.from(e.clipboardData?.types||[]);
+    if(requirementEditor&&!files.length&&clipboardTypes.includes('Files'))files=await readClipboardFiles();
+    let imageFiles=uniqueImageFiles(files.filter(isImageFile));
+    let ordinaryFiles=files.filter(file=>!isImageFile(file));
     const plainText=e.clipboardData?.getData('text/plain')||'';
     const html=e.clipboardData?.getData('text/html')||'';
     const imagePlaceholder=/^\s*\[图片\]\s*$/.test(plainText);
-    const mayContainImage=files.length||imagePlaceholder||clipboardTypes.includes('Files')||clipboardTypes.some(type=>type.startsWith('image/'));
+    const mayContainImage=imageFiles.length||imagePlaceholder||clipboardTypes.some(type=>type.startsWith('image/'));
+    const mayContainFile=requirementEditor&&ordinaryFiles.length;
+    if(ordinaryFiles.length&&!requirementEditor){
+      e.preventDefault();
+      showToast('普通文件请粘贴到需求记录，当前用例正文只支持图片。','error');
+      return;
+    }
     if(mayContainImage&&!canPasteCaseImage(target)){
       e.preventDefault();
       showImagePasteHint(target);
       return;
     }
-    if(mayContainImage&&isRepeatedImagePaste(target,files,html,plainText)){
+    if((mayContainImage||mayContainFile)&&isRepeatedFilePaste(target,files,html,plainText)){
       e.preventDefault();
       return;
     }
@@ -3110,20 +3508,21 @@ function setupPasteHandler(){
     // [图片] 是系统占位文本，不把它写进用例内容。
     const hasUsableText=normalizedHtml.replace(/<br>|<s>|<\/s>/g,'').trim()!==''
       &&!(/^(?:\s*<br>\s*)*\[图片\](?:\s*<br>\s*)*$/i.test(normalizedHtml));
-    if(!mayContainImage&&!hasUsableText)return;
+    const shouldInsertText=hasUsableText&&!ordinaryFiles.length;
+    if(!mayContainImage&&!mayContainFile&&!shouldInsertText)return;
     e.preventDefault();
-    if(hasUsableText){
+    if(shouldInsertText){
       insertPastedContentAtCaret(target,normalizedHtml,selectionRange);
       selectionRange=captureRichSelection(target);
     }
-    if(!mayContainImage)return;
-    if(!files.length)files=await readClipboardImageFiles();
-    if(!files.length)files=await readClipboardHtmlImageFiles(html);
+    if(!mayContainImage&&!mayContainFile)return;
+    if(!imageFiles.length&&mayContainImage)imageFiles=await readClipboardImageFiles();
+    if(!imageFiles.length&&mayContainImage)imageFiles=await readClipboardHtmlImageFiles(html);
     removeImagePlaceholder(target);
     if(requirementEditor){
-      await handlePastedRequirementImages(files,target,selectionRange);
+      await handlePastedRequirementFiles([...imageFiles,...ordinaryFiles],target,selectionRange);
     }else{
-      await handlePastedImages(files,target,selectionRange);
+      await handlePastedImages(imageFiles,target,selectionRange);
     }
   },true);
 }
@@ -3203,21 +3602,42 @@ $('#save-column-btn').onclick=saveColumnSettings;
 $('#add-custom-column-btn').onclick=addCustomColumn;
 $('#add-sum-column-btn').onclick=addSumColumn;
 $('#restore-default-columns-btn').onclick=restoreDefaultColumnOrder;
-$('#edit-mode-toggle').addEventListener('change',async e=>{
-  // 切换开关会触发当前编辑器失焦。如果先重绘表格，编辑器节点会被移除，
-  // 删除内容等最后一次修改就无法提交；先完成当前单元格保存，再切换界面。
-  clearPendingCellClick();
-  if(state.inlineEditing)await commitInlineCellEdit(state.inlineEditing);
-  if(state.quickAddRow){
-    const saved=await saveQuickRows({silent:true});
-    if(!saved){e.target.checked=state.editMode;return;}
+async function setEditMode(enabled){
+  const requested=Boolean(enabled);
+  const transition=++state.editModeTransition;
+  state.editModePending=true;
+  const toggle=$('#edit-mode-toggle');
+  if(toggle){toggle.checked=requested;toggle.disabled=true;}
+  try{
+    // 切换开关会触发当前编辑器失焦。如果先重绘表格，编辑器节点会被移除，
+    // 删除内容等最后一次修改就无法提交；先完成当前单元格保存，再切换界面。
+    clearPendingCellClick();
+    if(state.inlineEditing)await commitInlineCellEdit(state.inlineEditing);
+    if(state.quickAddRow){
+      const saved=await saveQuickRows({silent:true});
+      if(!saved)return;
+    }
+    // 列宽保存请求必须在重绘前完成，否则刷新返回的旧列配置会覆盖刚拖动的宽度。
+    await flushPendingColumnWidthSaves();
+    // 如果中途出现了新的切换请求，当前请求不能再覆盖最新状态。
+    if(transition!==state.editModeTransition)return;
+    state.editMode=requested;
+    if(state.editMode)state.actionsCollapsed=true;
+    renderProjects();renderTable();renderPagination();
+  }catch(err){
+    if(transition===state.editModeTransition){
+      showToast(`切换编辑模式失败：${err.message}`,'error');
+      state.editMode=!requested;
+    }
+  }finally{
+    if(transition===state.editModeTransition){
+      state.editModePending=false;
+      if(toggle)toggle.disabled=state.currentUser?.can_write!==true;
+      updateEditModeUI();
+    }
   }
-  // 列宽保存请求必须在重绘前完成，否则刷新返回的旧列配置会覆盖刚拖动的宽度。
-  await flushPendingColumnWidthSaves();
-  state.editMode=e.target.checked;
-  if(state.editMode)state.actionsCollapsed=true;
-  renderProjects();renderTable();renderPagination();
-});
+}
+$('#edit-mode-toggle').addEventListener('change',e=>{void setEditMode(e.target.checked);});
 $('#btn-toggle-sidebar').onclick=()=>{state.sidebarCollapsed=!state.sidebarCollapsed;$('#sidebar').classList.toggle('collapsed',state.sidebarCollapsed);};
 $('#table-wrapper').addEventListener('scroll',()=>scheduleSaveViewAnchor(),{passive:true});
 window.addEventListener('beforeunload',()=>saveViewAnchor());
@@ -3232,6 +3652,12 @@ $('#btn-save-quick-add').onclick=saveQuickRows;
 $('#btn-cancel-quick-add').onclick=cancelQuickRow;
 $('#save-requirement-btn').onclick=saveRequirement;
 function updateEditModeUI(){
+  const toggle=$('#edit-mode-toggle');
+  if(toggle){
+    // 所有重绘入口都经过这里，保证顶部开关和实际编辑状态始终一致。
+    toggle.checked=Boolean(state.editMode);
+    toggle.disabled=state.editModePending||state.currentUser?.can_write!==true;
+  }
   $$('.edit-mode-only').forEach(element=>{element.style.display=state.editMode?'inline-flex':'none';});
   const formatToolbar=$('#editor-format-toolbar');
   if(formatToolbar){

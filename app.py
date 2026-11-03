@@ -39,7 +39,7 @@ from openpyxl.worksheet.cell_range import CellRange
 import config
 from models import (
     db, Project, Version, CustomColumn, TestCase, CaseImage, CaseMerge,
-    Requirement, RequirementImage,
+    Requirement, RequirementImage, RequirementFile, SummarySection,
     Role, User, SYSTEM_COLUMNS, STATUS_LIST, PRIORITY_DISPLAY_MODES,
     normalize_case_image_markup,
 )
@@ -385,11 +385,12 @@ def request_is_outside_data_scope(user):
     project_ids = []
     version_ids = []
     case_ids = []
-    for key in ('project_id',):
+    for key in ('project_id', 'source_project_id', 'target_project_id'):
         if args.get(key) is not None:
             project_ids.append(args[key])
-    if args.get('version_id') is not None:
-        version_ids.append(args['version_id'])
+    for key in ('version_id', 'source_version_id', 'target_version_id'):
+        if args.get(key) is not None:
+            version_ids.append(args[key])
     if args.get('case_id') is not None:
         case_ids.append(args['case_id'])
     if args.get('image_id') is not None:
@@ -409,12 +410,26 @@ def request_is_outside_data_scope(user):
         image = db.session.get(RequirementImage, args['requirement_image_id'])
         if image and not project_is_accessible(image.requirement.version.project, user):
             return True
+    if args.get('file_id') is not None:
+        file_record = db.session.get(RequirementFile, args['file_id'])
+        if file_record and not project_is_accessible(file_record.requirement.version.project, user):
+            return True
+    if args.get('requirement_file_id') is not None:
+        file_record = db.session.get(RequirementFile, args['requirement_file_id'])
+        if file_record and not project_is_accessible(file_record.requirement.version.project, user):
+            return True
+    if args.get('summary_section_id') is not None:
+        section = db.session.get(SummarySection, args['summary_section_id'])
+        if section and not project_is_accessible(section.version.project, user):
+            return True
     payload = request.get_json(silent=True) or {}
     if isinstance(payload, dict):
-        if payload.get('project_id') is not None:
-            project_ids.append(payload.get('project_id'))
-        if payload.get('version_id') is not None:
-            version_ids.append(payload.get('version_id'))
+        for key in ('project_id', 'source_project_id', 'target_project_id'):
+            if payload.get(key) is not None:
+                project_ids.append(payload.get(key))
+        for key in ('version_id', 'source_version_id', 'target_version_id'):
+            if payload.get(key) is not None:
+                version_ids.append(payload.get(key))
         if isinstance(payload.get('case_ids'), list):
             case_ids.extend(payload.get('case_ids'))
     for project_id in project_ids:
@@ -704,6 +719,16 @@ def copy_version(project_id, version_id):
     try:
         db.session.add(new_version)
         db.session.flush()
+        for source_section in SummarySection.query.filter_by(
+                project_id=source_project.id, version_id=source.id
+        ).order_by(SummarySection.sort_order.asc(), SummarySection.id.asc()).all():
+            db.session.add(SummarySection(
+                project_id=target_project.id,
+                version_id=new_version.id,
+                title=source_section.title,
+                content=source_section.content,
+                sort_order=source_section.sort_order,
+            ))
         for source_column in query_version_columns(source_project.id, source.id):
                 db.session.add(CustomColumn(
                 project_id=target_project.id,
@@ -799,13 +824,59 @@ def copy_version(project_id, version_id):
             )
             db.session.add(copied_requirement)
             db.session.flush()
+            copied_image_ids = {}
             for source_image in source_requirement.images:
-                db.session.add(RequirementImage(
+                copied_image = RequirementImage(
                     requirement_id=copied_requirement.id,
                     filename=source_image.filename,
-                    image_data=source_image.image_data,
+                    image_data=bytes(source_image.image_data or b''),
                     mime_type=source_image.mime_type or 'application/octet-stream',
-                ))
+                )
+                db.session.add(copied_image)
+                db.session.flush()
+                copied_image_ids[source_image.id] = copied_image.id
+            copied_file_ids = {}
+            for source_file in source_requirement.files:
+                copied_file = RequirementFile(
+                    requirement_id=copied_requirement.id,
+                    filename=source_file.filename,
+                    file_data=bytes(source_file.file_data or b''),
+                    mime_type=source_file.mime_type or 'application/octet-stream',
+                    file_size=source_file.file_size or 0,
+                )
+                db.session.add(copied_file)
+                db.session.flush()
+                copied_file_ids[source_file.id] = copied_file.id
+
+            # 需求正文里的图片/文件链接指向旧记录，副本必须改为新附件 ID。
+            copied_content = source_requirement.content or ''
+            for source_id, copied_id in copied_image_ids.items():
+                copied_content = re.sub(
+                    r'(data-requirement-image-id\s*=\s*["\'])' + str(source_id) + r'(["\'])',
+                    lambda match: match.group(1) + str(copied_id) + match.group(2),
+                    copied_content,
+                    flags=re.IGNORECASE,
+                )
+                copied_content = re.sub(
+                    r'(/api/requirement-images/)' + str(source_id) + r'(/content\b)',
+                    lambda match: match.group(1) + str(copied_id) + match.group(2),
+                    copied_content,
+                    flags=re.IGNORECASE,
+                )
+            for source_id, copied_id in copied_file_ids.items():
+                copied_content = re.sub(
+                    r'(data-requirement-file-id\s*=\s*["\'])' + str(source_id) + r'(["\'])',
+                    lambda match: match.group(1) + str(copied_id) + match.group(2),
+                    copied_content,
+                    flags=re.IGNORECASE,
+                )
+                copied_content = re.sub(
+                    r'(/api/requirement-files/)' + str(source_id) + r'(/content\b)',
+                    lambda match: match.group(1) + str(copied_id) + match.group(2),
+                    copied_content,
+                    flags=re.IGNORECASE,
+                )
+            copied_requirement.content = copied_content
 
         db.session.commit()
         return jsonify({'success': True, 'data': {
@@ -1015,6 +1086,73 @@ def get_requirement_image_content(image_id):
 def delete_requirement_image(image_id):
     image = RequirementImage.query.get_or_404(image_id)
     db.session.delete(image)
+    db.session.commit()
+    return jsonify({'success': True})
+
+
+def uploaded_requirement_filename(filename):
+    """保留需求附件的真实扩展名和名称，同时去掉客户端路径。"""
+    raw_name = str(filename or '').replace('\x00', '').replace('\r', '').replace('\n', '').strip()
+    raw_name = re.split(r'[\\/]', raw_name)[-1].strip()
+    return raw_name[:255] or '需求文件'
+
+
+@app.route('/api/requirements/<int:requirement_id>/files', methods=['GET'])
+def get_requirement_files(requirement_id):
+    record = requirement_for_scope(requirement_id)
+    return jsonify({'success': True, 'data': [file.to_dict() for file in record.files]})
+
+
+@app.route('/api/requirements/<int:requirement_id>/files', methods=['POST'])
+def upload_requirement_files(requirement_id):
+    """接收任意类型的需求文件，不按扩展名或 MIME 类型拦截。"""
+    record = requirement_for_scope(requirement_id)
+    files = request.files.getlist('files') or request.files.getlist('file')
+    if not files:
+        return jsonify({'success': False, 'message': '未上传文件'}), 400
+    created = []
+    for uploaded in files:
+        filename = uploaded_requirement_filename(uploaded.filename)
+        file_data = uploaded.read()
+        if file_data is None:
+            continue
+        mime_type = (
+            uploaded.mimetype
+            or mimetypes.guess_type(filename)[0]
+            or 'application/octet-stream'
+        )[:100]
+        file_record = RequirementFile(
+            requirement_id=record.id,
+            filename=filename,
+            file_data=file_data,
+            mime_type=mime_type,
+            file_size=len(file_data),
+        )
+        db.session.add(file_record)
+        created.append(file_record)
+    if not created:
+        return jsonify({'success': False, 'message': '未找到有效文件'}), 400
+    db.session.commit()
+    return jsonify({'success': True, 'data': [file.to_dict() for file in created]})
+
+
+@app.route('/api/requirement-files/<int:file_id>/content', methods=['GET'])
+def get_requirement_file_content(file_id):
+    file_record = RequirementFile.query.get_or_404(file_id)
+    response = send_file(
+        io.BytesIO(bytes(file_record.file_data or b'')),
+        mimetype=file_record.mime_type or 'application/octet-stream',
+        as_attachment=True,
+        download_name=file_record.filename or '需求文件',
+    )
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    return response
+
+
+@app.route('/api/requirement-files/<int:file_id>', methods=['DELETE'])
+def delete_requirement_file(file_id):
+    file_record = RequirementFile.query.get_or_404(file_id)
+    db.session.delete(file_record)
     db.session.commit()
     return jsonify({'success': True})
 
@@ -1842,7 +1980,9 @@ def create_case():
         precondition=data.get('precondition', ''),
         steps=data.get('steps', ''),
         expected_result=data.get('expected_result', ''),
-        priority=data.get('priority', ''),
+        # 新建用例没有填写优先级时使用固定默认值，避免前端编辑下拉框
+        # 显示 P0、退出编辑后数据库却仍为空的假象。
+        priority=data.get('priority') or 'P0',
         status='' if title_has_strikethrough(title) else requested_status,
         remark=data.get('remark', ''),
         row_height=normalize_row_height(data.get('row_height')),
@@ -1912,7 +2052,8 @@ def create_cases_batch():
             precondition=item.get('precondition', ''),
             steps=item.get('steps', ''),
             expected_result=item.get('expected_result', ''),
-            priority=item.get('priority', ''),
+            # 批量新增（快速添加行）同样保证优先级落库，不依赖前端控件是否存在。
+            priority=item.get('priority') or 'P0',
             status='' if title_has_strikethrough(title) else requested_status,
             remark=item.get('remark', ''),
             row_height=normalize_row_height(item.get('row_height')),
@@ -2103,9 +2244,80 @@ def _rebuild_merges_for_case_order(project_id, version_id, ordered_cases):
             ))
 
 
+def _prepare_clipboard_custom_columns(
+        source_project_id, source_version_id, target_project_id, target_version_id):
+    """为跨版本复制建立自定义列映射，不覆盖目标版本已有列配置。
+
+    同名列优先复用目标列；没有对应列时才在目标版本末尾创建一列。
+    这样 1.2.0 和 1.2.1 的列设置可以不同，但复制的自定义字段不会悄悄丢失。
+    """
+    source_columns = query_version_columns(source_project_id, source_version_id)
+    target_columns = query_version_columns(target_project_id, target_version_id)
+    target_by_key = {column.key: column for column in target_columns}
+    target_by_name = {column.name: column for column in target_columns}
+    target_keys = set(target_by_key)
+    max_order = max(
+        (column.sort_order if column.sort_order is not None else 0
+         for column in target_columns),
+        default=-1,
+    )
+    key_map = {}
+
+    for source_column in source_columns:
+        if source_column.is_system:
+            continue
+        target_column = target_by_key.get(source_column.key)
+        if target_column is None:
+            target_column = target_by_name.get(source_column.name)
+        if target_column is None:
+            target_key = source_column.key
+            if target_key in target_keys:
+                suffix = 2
+                while f'{target_key}_{suffix}' in target_keys:
+                    suffix += 1
+                target_key = f'{target_key}_{suffix}'
+            max_order += 1
+            target_column = CustomColumn(
+                project_id=target_project_id,
+                version_id=target_version_id,
+                name=source_column.name,
+                key=target_key,
+                is_system=False,
+                is_visible=source_column.is_visible,
+                width=source_column.width,
+                sort_order=max_order,
+                text_align=source_column.text_align or 'left',
+                aggregate_type=source_column.aggregate_type or '',
+                priority_mode=source_column.priority_mode or 'codes',
+            )
+            db.session.add(target_column)
+            db.session.flush()
+            target_by_key[target_key] = target_column
+            target_by_name[source_column.name] = target_column
+            target_keys.add(target_key)
+        if not target_column.is_system:
+            key_map[source_column.key] = target_column.key
+
+    return key_map, {
+        column.key for column in target_by_key.values() if not column.is_system
+    }
+
+
+def _map_clipboard_custom_fields(source_case, custom_key_map, target_custom_keys):
+    """按目标版本的自定义列保存字段，避免直接复制旧版本 JSON。"""
+    mapped = {}
+    for source_key, value in source_case.get_custom_fields().items():
+        target_key = custom_key_map.get(source_key)
+        if target_key is None and source_key in target_custom_keys:
+            target_key = source_key
+        if target_key:
+            mapped[target_key] = value
+    return mapped
+
+
 @app.route('/api/projects/<int:project_id>/versions/<int:version_id>/cases/clipboard', methods=['POST'])
 def clipboard_cases(project_id, version_id):
-    """在当前版本中复制或剪切多条用例，并粘贴到指定首列行之前。"""
+    """复制或剪切用例；复制支持不同项目/版本，剪切仍只允许当前版本。"""
     data = request.json or {}
     action = str(data.get('action') or '').strip().lower()
     if action not in {'copy', 'cut'}:
@@ -2116,34 +2328,78 @@ def clipboard_cases(project_id, version_id):
         return jsonify({'success': False, 'message': '用例编号格式错误'}), 400
     try:
         case_ids = list(dict.fromkeys(int(case_id) for case_id in raw_ids))
-        target_id = int(data.get('target_case_id'))
     except (TypeError, ValueError):
-        return jsonify({'success': False, 'message': '请先选择用例和粘贴目标行'}), 400
+        return jsonify({'success': False, 'message': '用例编号格式错误'}), 400
     if not case_ids:
         return jsonify({'success': False, 'message': '请先选择要操作的用例'}), 400
 
+    try:
+        source_project_id = int(data.get('source_project_id') or project_id)
+        source_version_id = int(data.get('source_version_id') or version_id)
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'message': '来源项目或版本无效'}), 400
+
+    source_project = Project.query.filter_by(
+        id=source_project_id, data_scope=current_data_scope()
+    ).first()
+    source_version = Version.query.filter_by(
+        id=source_version_id, project_id=source_project_id
+    ).first() if source_project else None
+    target_project = Project.query.filter_by(
+        id=project_id, data_scope=current_data_scope()
+    ).first()
+    target_version = Version.query.filter_by(
+        id=version_id, project_id=project_id
+    ).first() if target_project else None
+    if not source_version or not target_version:
+        return jsonify({'success': False, 'message': '来源或目标版本不存在'}), 404
+    if action == 'cut' and (
+            source_project_id != project_id or source_version_id != version_id):
+        return jsonify({'success': False, 'message': '剪切只支持当前版本，跨版本请使用复制'}), 400
+
+    raw_target_id = data.get('target_case_id')
+    try:
+        target_id = int(raw_target_id) if raw_target_id not in (None, '', 0, '0') else None
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'message': '粘贴目标行无效'}), 400
+
+    # 直接调用接口时保证目标版本有系统列；来源版本只读，不能因为复制动作
+    # 改写来源版本的列配置或其他数据。
+    init_system_columns(project_id, version_id)
+
     target = TestCase.query.filter_by(
         id=target_id, project_id=project_id, version_id=version_id
-    ).first()
-    if not target:
+    ).first() if target_id else None
+    if target_id and not target:
         return jsonify({'success': False, 'message': '粘贴目标行不存在或不属于当前版本'}), 404
 
-    ordered_cases = TestCase.query.filter_by(
+    source_cases = TestCase.query.filter_by(
+        project_id=source_project_id, version_id=source_version_id
+    ).all()
+    source_cases.sort(key=_case_display_sort_key)
+    source_by_id = {case.id: case for case in source_cases}
+    if any(case_id not in source_by_id for case_id in case_ids):
+        return jsonify({'success': False, 'message': '只能操作来源版本中的用例'}), 400
+
+    target_cases = TestCase.query.filter_by(
         project_id=project_id, version_id=version_id
     ).all()
-    ordered_cases.sort(key=_case_display_sort_key)
-    source_by_id = {case.id: case for case in ordered_cases}
-    if any(case_id not in source_by_id for case_id in case_ids):
-        return jsonify({'success': False, 'message': '只能操作当前版本中的用例'}), 400
-    if target_id in case_ids:
+    target_cases.sort(key=_case_display_sort_key)
+    if target_id and target_id in case_ids:
         return jsonify({'success': False, 'message': '粘贴目标行不能是选中的用例'}), 400
 
     requested_ids = set(case_ids)
-    selected_cases = [source_by_id[case.id] for case in ordered_cases if case.id in requested_ids]
+    selected_cases = [
+        case for case in source_cases if case.id in requested_ids
+    ]
     selected_set = {case.id for case in selected_cases}
     source_merges = CaseMerge.query.filter_by(
-        project_id=project_id, version_id=version_id
+        project_id=source_project_id, version_id=source_version_id
     ).all()
+
+    custom_key_map, target_custom_keys = _prepare_clipboard_custom_columns(
+        source_project_id, source_version_id, project_id, version_id
+    )
 
     # 剪切直接复用原对象；复制则连同自定义字段、行高、执行结果和图片创建新对象。
     pasted_cases = list(selected_cases)
@@ -2165,10 +2421,12 @@ def clipboard_cases(project_id, version_id):
                 priority=source_case.priority,
                 status=source_case.status,
                 remark=source_case.remark,
-                custom_fields=source_case.custom_fields,
                 row_height=source_case.row_height or 36,
                 sort_order=0,
             )
+            copied_case.set_custom_fields(_map_clipboard_custom_fields(
+                source_case, custom_key_map, target_custom_keys
+            ))
             db.session.add(copied_case)
             db.session.flush()
             case_id_map[source_case.id] = copied_case.id
@@ -2217,7 +2475,7 @@ def clipboard_cases(project_id, version_id):
                     custom[key] = image_tag_pattern.sub(replace_image_tag, value)
             copied_case.set_custom_fields(custom)
 
-        # 只有完整选中一个合并组时才复制该合并关系，部分选中不强行合并。
+        # 只有完整选中一个来源合并组时才复制该合并关系，部分选中不强行合并。
         for source_merge in source_merges:
             member_ids = source_merge.get_case_ids()
             if source_merge.column_key == 'case_no' or len(member_ids) < 2:
@@ -2229,15 +2487,18 @@ def clipboard_cases(project_id, version_id):
                 ))
 
     remaining_cases = (
-        [case for case in ordered_cases if case.id not in selected_set]
-        if action == 'cut' else list(ordered_cases)
+        [case for case in target_cases if case.id not in selected_set]
+        if action == 'cut' else list(target_cases)
     )
-    target_index = next(
-        (index for index, case in enumerate(remaining_cases) if case.id == target_id),
-        None,
-    )
-    if target_index is None:
-        return jsonify({'success': False, 'message': '无法确定粘贴目标位置'}), 400
+    if target_id is None:
+        target_index = len(remaining_cases)
+    else:
+        target_index = next(
+            (index for index, case in enumerate(remaining_cases) if case.id == target_id),
+            None,
+        )
+        if target_index is None:
+            return jsonify({'success': False, 'message': '无法确定粘贴目标位置'}), 400
     final_cases = (
         remaining_cases[:target_index] + pasted_cases + remaining_cases[target_index:]
     )
@@ -2264,6 +2525,8 @@ def clipboard_cases(project_id, version_id):
             'count': len(pasted_cases),
             'target_case_id': target_id,
             'case_ids': [case.id for case in pasted_cases],
+            'source_project_id': source_project_id,
+            'source_version_id': source_version_id,
         },
     })
 
@@ -2593,6 +2856,12 @@ def build_summary_data(project_id, version_id, field_key='remark'):
         {'key': column.key, 'name': column.name, 'is_system': bool(column.is_system)}
         for column in columns
     ]
+    custom_sections = [
+        section.to_dict()
+        for section in SummarySection.query.filter_by(
+            project_id=project_id, version_id=version_id
+        ).order_by(SummarySection.sort_order.asc(), SummarySection.id.asc()).all()
+    ]
     return {
         'total': total,
         'excluded_strikethrough': len(excluded_groups),
@@ -2608,11 +2877,21 @@ def build_summary_data(project_id, version_id, field_key='remark'):
         'summary_field_key': selected_column.key if selected_column else '',
         'summary_field_name': selected_column.name if selected_column else '',
         'summary_fields': fields,
+        'custom_sections': custom_sections,
         'fail_reasons': reasons([group for group in logical_groups if group[0].status == '失败']),
         'skip_reasons': reasons([group for group in logical_groups if group[0].status == '跳过']),
         'block_reasons': reasons([group for group in logical_groups if group[0].status == '阻塞']),
         'can_summarize': counts['未执行'] == 0 and total > 0,
     }
+
+
+def custom_summary_lines(value):
+    """把人工总结内容按行整理成问题列表，空行不参与编号。"""
+    return [
+        line.strip()
+        for line in str(value or '').replace('\r\n', '\n').replace('\r', '\n').split('\n')
+        if line.strip()
+    ]
 
 
 @app.route('/api/projects/<int:project_id>/versions/<int:version_id>/summary', methods=['GET'])
@@ -2623,6 +2902,57 @@ def get_summary(project_id, version_id):
     if data is None:
         return jsonify({'success': False, 'message': '项目或版本不存在'}), 404
     return jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/projects/<int:project_id>/versions/<int:version_id>/summary-sections', methods=['POST'])
+def create_summary_section(project_id, version_id):
+    """为当前版本新增一个人工总结项。"""
+    Version.query.filter_by(id=version_id, project_id=project_id).first_or_404()
+    data = request.json or {}
+    title = str(data.get('title') or '').strip()
+    if not title:
+        return jsonify({'success': False, 'message': '总结标题不能为空'}), 400
+    max_order = db.session.query(db.func.max(SummarySection.sort_order)).filter_by(
+        project_id=project_id, version_id=version_id
+    ).scalar()
+    section = SummarySection(
+        project_id=project_id,
+        version_id=version_id,
+        title=title[:255],
+        content=str(data.get('content') or ''),
+        sort_order=(max_order if max_order is not None else -1) + 1,
+    )
+    db.session.add(section)
+    db.session.commit()
+    return jsonify({'success': True, 'data': section.to_dict()})
+
+
+@app.route('/api/summary-sections/<int:summary_section_id>', methods=['PUT'])
+def update_summary_section(summary_section_id):
+    section = SummarySection.query.get_or_404(summary_section_id)
+    data = request.json or {}
+    if 'title' in data:
+        title = str(data.get('title') or '').strip()
+        if not title:
+            return jsonify({'success': False, 'message': '总结标题不能为空'}), 400
+        section.title = title[:255]
+    if 'content' in data:
+        section.content = str(data.get('content') or '')
+    if 'sort_order' in data:
+        try:
+            section.sort_order = max(0, int(data.get('sort_order')))
+        except (TypeError, ValueError):
+            return jsonify({'success': False, 'message': '总结排序值无效'}), 400
+    db.session.commit()
+    return jsonify({'success': True, 'data': section.to_dict()})
+
+
+@app.route('/api/summary-sections/<int:summary_section_id>', methods=['DELETE'])
+def delete_summary_section(summary_section_id):
+    section = SummarySection.query.get_or_404(summary_section_id)
+    db.session.delete(section)
+    db.session.commit()
+    return jsonify({'success': True})
 
 
 def summary_export_html(project, version, data, show_images):
@@ -2665,6 +2995,21 @@ def summary_export_html(project, version, data, show_images):
         f'<section><h2>{title}（{len(items)}）</h2>{render_items(items)}</section>'
         for title, items in sections
     )
+    custom_blocks = []
+    for section in data.get('custom_sections', []):
+        custom_title = html.escape(str(section.get('title') or '自定义总结'))
+        lines = custom_summary_lines(section.get('content'))
+        if lines:
+            content_html = '<ol>' + ''.join(
+                f'<li>{html.escape(line)}</li>' for line in lines
+            ) + '</ol>'
+        else:
+            content_html = '<p class="empty">无</p>'
+        custom_blocks.append(
+            f'<section class="custom-summary-section"><h2>{custom_title}（{len(lines)}）</h2>'
+            f'{content_html}</section>'
+        )
+    custom_html = ''.join(custom_blocks)
     image_note = '显示图片' if show_images else '不显示图片'
     excluded_note = (
         f"　|　已排除标题带删除线的 {data.get('excluded_strikethrough', 0)} 条用例"
@@ -2679,7 +3024,8 @@ h1{{margin:0 0 4px}} .meta{{color:#909399;margin-bottom:20px}}
 .cards{{display:grid;grid-template-columns:repeat(6,1fr);gap:10px;margin-bottom:26px}}
 .card{{padding:12px;text-align:center;background:#f5f7fa;border-radius:8px}} .num{{font-size:25px;font-weight:bold}}
 section{{margin-top:22px}} h2{{font-size:17px;border-bottom:1px solid #ebeef5;padding-bottom:7px}}
-li{{margin:8px 0}} .summary-reason{{color:#f56c6c}} .empty{{color:#909399}} .summary-images{{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}}
+li{{margin:8px 0;font-size:16px;line-height:1.7}} .summary-reason{{color:#f56c6c}} .empty{{color:#909399;font-size:16px}} .summary-images{{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}}
+.custom-summary-content{{white-space:normal;line-height:1.8;padding:10px 14px;background:#f8f9fb;border-radius:6px}}
 .summary-images img{{max-width:220px;max-height:160px;object-fit:contain;border:1px solid #dcdfe6;border-radius:5px}}
 @media(max-width:760px){{.cards{{grid-template-columns:repeat(3,1fr)}}}}
 </style></head><body><main class="page">
@@ -2688,7 +3034,7 @@ li{{margin:8px 0}} .summary-reason{{color:#f56c6c}} .empty{{color:#909399}} .sum
 <div class="cards"><div class="card"><div class="num">{data['total']}</div>总用例</div>
 <div class="card"><div class="num">{data['completed']}</div>完成</div><div class="card completion"><div class="num">{data['completed_percent']}%</div>完成率</div><div class="card"><div class="num">{data['unexecuted']}</div>未执行</div>
 <div class="card"><div class="num">{data['success']}</div>通过</div><div class="card"><div class="num">{data['fail']}</div>失败</div><div class="card"><div class="num">{data['block']}</div>阻塞</div><div class="card"><div class="num">{data['skip']}</div>跳过</div></div>
-{section_html}</main></body></html>'''
+{section_html}{custom_html}</main></body></html>'''
 
 
 def render_summary_png(project, version, data, show_images):
@@ -2840,7 +3186,30 @@ def render_summary_png(project, version, data, show_images):
             y += 8
         y += 12
 
-    final_height = max(900, min(y + 35, 6000))
+    for section in data.get('custom_sections', []):
+        custom_title = str(section.get('title') or '自定义总结')
+        lines = custom_summary_lines(section.get('content'))
+        draw.text((margin, y), f'{custom_title}（{len(lines)}）', font=section_font, fill=text_color)
+        y += 36
+        draw.line((margin, y, width - margin, y), fill=(235, 238, 245), width=1)
+        y += 14
+        if not lines:
+            draw.text((margin + 6, y), '无', font=small_font, fill=muted_color)
+            y += 30
+            continue
+        for item_index, line in enumerate(lines, 1):
+            prefix = f'{item_index}. '
+            draw.text((margin + 6, y), prefix, font=bold_font, fill=text_color)
+            prefix_width = draw.textlength(prefix, font=bold_font)
+            y = draw_lines(
+                line, margin + 6 + int(prefix_width), y, body_font,
+                text_color, content_width - 12 - int(prefix_width)
+            )
+            y += 8
+        y += 24
+
+    # 总结内容可能很多，导出图高度必须随实际绘制内容增长，不能截断长总结。
+    final_height = max(900, y + 35)
     if final_height != image.height:
         image = image.crop((0, 0, width, final_height))
     output = io.BytesIO()
@@ -2989,6 +3358,49 @@ def inspect_excel_bounds(file_storage):
             return last_value_row, merge_ranges
     finally:
         stream.seek(0)
+
+
+def load_xlsx_images(raw_bytes):
+    """读取 xlsx 工作表中的浮动图片，并按其左上角锚点归属到单元格。
+
+    openpyxl 的 ``read_only=True`` 适合大表读取单元格，但不会加载工作表的
+    drawing 图片。导入流程仍使用只读工作簿读取文本，同时用一个普通工作簿
+    只读取图片锚点和二进制内容，避免把图片误当成空单元格。
+    """
+    with ZipFile(io.BytesIO(raw_bytes)) as archive:
+        has_embedded_images = any(
+            name.startswith('xl/media/') for name in archive.namelist()
+        )
+    if not has_embedded_images:
+        return None, {}, 1
+
+    workbook = openpyxl.load_workbook(
+        io.BytesIO(raw_bytes), read_only=False, data_only=False
+    )
+    worksheet = workbook.active
+    images_by_cell = {}
+    max_image_row = 1
+    for image_index, image in enumerate(getattr(worksheet, '_images', []), start=1):
+        anchor = getattr(image, 'anchor', None)
+        marker = getattr(anchor, '_from', None)
+        if marker is None:
+            continue
+        row_number = int(marker.row) + 1
+        column_number = int(marker.col) + 1
+        image_data = image._data()
+        if not image_data:
+            continue
+        image_format = str(getattr(image, 'format', '') or 'png').lower()
+        if image_format == 'jpg':
+            image_format = 'jpeg'
+        filename = f'excel_image_{row_number}_{column_number}_{image_index}.{image_format}'
+        images_by_cell.setdefault((row_number, column_number), []).append({
+            'filename': filename,
+            'image_data': bytes(image_data),
+            'mime_type': detect_image_mime(image_data, '', filename),
+        })
+        max_image_row = max(max_image_row, row_number)
+    return workbook, images_by_cell, max_image_row
 
 
 def safe_custom_key(name):
@@ -3149,6 +3561,8 @@ def import_cases(project_id, version_id):
         return jsonify({'success': False, 'message': '导入位置只能选择顶部或底部'}), 400
 
     wb = None
+    image_workbook = None
+    imported_images_by_cell = {}
     legacy_book = None
     try:
         version = Version.query.filter_by(id=version_id, project_id=project_id).first()
@@ -3170,6 +3584,8 @@ def import_cases(project_id, version_id):
             try:
                 last_data_row, worksheet_merges = inspect_excel_bounds(excel_stream)
                 wb = openpyxl.load_workbook(excel_stream, read_only=True, data_only=False)
+                image_workbook, imported_images_by_cell, image_last_row = load_xlsx_images(raw_bytes)
+                last_data_row = max(last_data_row, image_last_row)
             except (BadZipFile, KeyError, ValueError, OSError) as exc:
                 raise ValueError(
                     'Excel 文件格式不完整或已损坏，请重新保存为标准 .xlsx 后再导入'
@@ -3290,12 +3706,15 @@ def import_cases(project_id, version_id):
         }
 
         data_rows = []
+        image_row_numbers = {row_number for row_number, _ in imported_images_by_cell}
         for excel_row_number, row in enumerate(rows[1:], start=2):
             values = list(row[:len(headers)])
             # 合并单元格的非首行通常没有值；即使整行为空，也要保留为一条用例，
-            # 否则无法还原 Excel 中的纵向合并关系。
+            # 否则无法还原 Excel 中的纵向合并关系。仅有浮动图片的行也必须保留，
+            # 否则图片没有对应的用例可以保存。
             if (not any(cell.value is not None and str(cell.value).strip() for cell in values)
-                    and excel_row_number not in merged_row_numbers):
+                    and excel_row_number not in merged_row_numbers
+                    and excel_row_number not in image_row_numbers):
                 continue
             data_rows.append((excel_row_number, values))
 
@@ -3318,6 +3737,10 @@ def import_cases(project_id, version_id):
             count=len(data_rows)
         ) if data_rows else []
         imported_case_ids_by_row = {}
+        imported_keys_by_column = {
+            index + 1: (system_key or imported_custom_keys.get(header))
+            for index, header, system_key in mapped_headers
+        }
         for row_idx, (excel_row_number, row) in enumerate(data_rows):
             custom_fields = {}
             for idx, h in custom_cols:
@@ -3355,6 +3778,44 @@ def import_cases(project_id, version_id):
             case.set_custom_fields(custom_fields)
             db.session.add(case)
             db.session.flush()
+            # Excel 图片是浮动对象，不会出现在 cell.value 中。将锚点所在的图片
+            # 保存到当前用例，并在对应系统列/自定义列写入平台可识别的图片标签。
+            for (image_row, image_column), image_items in imported_images_by_cell.items():
+                if image_row != excel_row_number:
+                    continue
+                column_key = imported_keys_by_column.get(image_column)
+                if not column_key:
+                    continue
+                image_markup = []
+                for image_item in image_items:
+                    image = CaseImage(
+                        test_case_id=case.id,
+                        filename=image_item['filename'],
+                        image_data=image_item['image_data'],
+                        mime_type=image_item['mime_type'],
+                    )
+                    db.session.add(image)
+                    db.session.flush()
+                    image_markup.append(
+                        f'<img class="rich-content-image" '
+                        f'data-image-id="{image.id}" '
+                        f'src="/api/images/{image.id}/content" alt="图片">'
+                    )
+                if not image_markup:
+                    continue
+                markup = '<br>'.join(image_markup)
+                if column_key in values_by_system_key:
+                    current_value = values_by_system_key.get(column_key, '')
+                    values_by_system_key[column_key] = (
+                        f'{current_value}<br>{markup}' if current_value else markup
+                    )
+                    setattr(case, column_key, values_by_system_key[column_key])
+                elif column_key in custom_fields:
+                    current_value = custom_fields.get(column_key, '')
+                    custom_fields[column_key] = (
+                        f'{current_value}<br>{markup}' if current_value else markup
+                    )
+            case.set_custom_fields(custom_fields)
             imported_case_ids_by_row[excel_row_number] = case.id
             created_count += 1
             if not values_by_system_key.get('case_no'):
@@ -3362,10 +3823,6 @@ def import_cases(project_id, version_id):
 
         # 自动还原 Excel 中同一列的纵向合并。横向合并无法映射到当前用例表的
         # “同一列跨行”模型，因此保留原数据但不创建错误的合并记录。
-        imported_keys_by_column = {
-            index + 1: (system_key or imported_custom_keys.get(header))
-            for index, header, system_key in mapped_headers
-        }
         for merged in vertical_merges:
             column_key = imported_keys_by_column.get(merged.min_col)
             # 用例编号按真实用例行编号，不能继承 Excel 中的纵向编号合并。
@@ -3403,6 +3860,8 @@ def import_cases(project_id, version_id):
     finally:
         if wb is not None:
             wb.close()
+        if image_workbook is not None:
+            image_workbook.close()
         if legacy_book is not None:
             legacy_book.release_resources()
 

@@ -117,6 +117,7 @@ class Project(db.Model):
     columns = db.relationship('CustomColumn', backref='project', lazy=True, cascade='all, delete-orphan')
     cases = db.relationship('TestCase', backref='project', lazy=True, cascade='all, delete-orphan')
     merges = db.relationship('CaseMerge', backref='project', lazy=True, cascade='all, delete-orphan')
+    summary_sections = db.relationship('SummarySection', backref='project', lazy=True, cascade='all, delete-orphan')
 
     def to_dict(self):
         return {
@@ -141,14 +142,46 @@ class Version(db.Model):
     merges = db.relationship('CaseMerge', backref='version', lazy=True, cascade='all, delete-orphan')
     columns = db.relationship('CustomColumn', backref='version', lazy=True, cascade='all, delete-orphan')
     requirements = db.relationship('Requirement', backref='version', lazy=True, cascade='all, delete-orphan')
+    summary_sections = db.relationship('SummarySection', backref='version', lazy=True, cascade='all, delete-orphan')
 
     def to_dict(self):
+        # 需求记录按钮需要区分“只有标题的空记录”和“确实有正文/附件的记录”。
+        # 这里返回汇总状态，避免前端为了显示颜色逐条请求需求正文。
+        has_requirement_content = any(
+            requirement.has_content() for requirement in self.requirements
+        )
         return {
             'id': self.id,
             'project_id': self.project_id,
             'version_name': self.version_name,
             'sort_order': self.sort_order,
+            'has_requirement_content': has_requirement_content,
             'created_at': self.created_at.strftime('%Y-%m-%d %H:%M:%S') if self.created_at else None,
+        }
+
+
+class SummarySection(db.Model):
+    """当前版本的人工总结项，例如“风险”“遗留问题”等。"""
+    __tablename__ = 'summary_sections'
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    project_id = db.Column(db.Integer, db.ForeignKey('projects.id'), nullable=False)
+    version_id = db.Column(db.Integer, db.ForeignKey('versions.id'), nullable=False)
+    title = db.Column(db.String(255), nullable=False, default='自定义总结')
+    content = db.Column(db.Text, nullable=False, default='')
+    sort_order = db.Column(db.Integer, nullable=False, default=0)
+    created_at = db.Column(db.DateTime, default=datetime.now)
+    updated_at = db.Column(db.DateTime, default=datetime.now, onupdate=datetime.now)
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'project_id': self.project_id,
+            'version_id': self.version_id,
+            'title': self.title or '自定义总结',
+            'content': self.content or '',
+            'sort_order': self.sort_order,
+            'created_at': self.created_at.strftime('%Y-%m-%d %H:%M:%S') if self.created_at else None,
+            'updated_at': self.updated_at.strftime('%Y-%m-%d %H:%M:%S') if self.updated_at else None,
         }
 
 
@@ -278,6 +311,7 @@ class Requirement(db.Model):
     updated_at = db.Column(db.DateTime, default=datetime.now, onupdate=datetime.now)
 
     images = db.relationship('RequirementImage', backref='requirement', lazy=True, cascade='all, delete-orphan')
+    files = db.relationship('RequirementFile', backref='requirement', lazy=True, cascade='all, delete-orphan')
 
     def get_table_data(self):
         try:
@@ -288,6 +322,21 @@ class Requirement(db.Model):
 
     def set_table_data(self, value):
         self.table_data = json.dumps(value if isinstance(value, list) else [], ensure_ascii=False)
+
+    def has_content(self):
+        """判断需求是否存在可展示内容，而不是只判断是否创建过记录。"""
+        raw = str(self.content or '')
+        # 编辑器保存的空正文通常是 <p><br></p>，需要按空内容处理。
+        visible_text = re.sub(r'<[^>]*>', ' ', raw)
+        visible_text = visible_text.replace('&nbsp;', ' ').strip()
+        return bool(
+            visible_text
+            or re.search(r'<(?:img|table)\b', raw, re.IGNORECASE)
+            # 只查询附件 ID，不把图片/文件二进制加载到版本列表接口中。
+            or db.session.query(RequirementImage.id).filter_by(requirement_id=self.id).first()
+            or db.session.query(RequirementFile.id).filter_by(requirement_id=self.id).first()
+            or self.get_table_data()
+        )
 
     def to_dict(self):
         return {
@@ -300,6 +349,7 @@ class Requirement(db.Model):
             'table_data': self.get_table_data(),
             'sort_order': self.sort_order,
             'images': [image.to_dict() for image in self.images],
+            'files': [file.to_dict() for file in self.files],
             'created_at': self.created_at.strftime('%Y-%m-%d %H:%M:%S') if self.created_at else None,
             'updated_at': self.updated_at.strftime('%Y-%m-%d %H:%M:%S') if self.updated_at else None,
         }
@@ -322,6 +372,30 @@ class RequirementImage(db.Model):
             'filename': self.filename,
             'mime_type': self.mime_type or 'application/octet-stream',
             'content_url': f'/api/requirement-images/{self.id}/content',
+            'created_at': self.created_at.strftime('%Y-%m-%d %H:%M:%S') if self.created_at else None,
+        }
+
+
+class RequirementFile(db.Model):
+    """需求记录的通用文件附件，文件本体存 MySQL，不限制扩展名或 MIME 类型。"""
+    __tablename__ = 'requirement_files'
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    requirement_id = db.Column(db.Integer, db.ForeignKey('requirements.id'), nullable=False)
+    filename = db.Column(db.String(255), nullable=False, default='需求文件')
+    file_data = db.Column(LONGBLOB, nullable=False)
+    mime_type = db.Column(db.String(100), nullable=False, default='application/octet-stream')
+    file_size = db.Column(db.BigInteger, nullable=False, default=0)
+    created_at = db.Column(db.DateTime, default=datetime.now)
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'requirement_id': self.requirement_id,
+            'filename': self.filename,
+            'mime_type': self.mime_type or 'application/octet-stream',
+            'file_size': int(self.file_size or 0),
+            'content_url': f'/api/requirement-files/{self.id}/content',
+            'download_url': f'/api/requirement-files/{self.id}/content?download=1',
             'created_at': self.created_at.strftime('%Y-%m-%d %H:%M:%S') if self.created_at else None,
         }
 
