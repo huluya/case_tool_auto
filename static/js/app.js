@@ -645,6 +645,48 @@ function sanitizeRequirementHtml(value){
   return template.innerHTML;
 }
 
+function sanitizeSummaryHtml(value){
+  const raw=(value??'').toString();
+  if(!isRichTextValue(raw))return escapeHtml(raw).replace(/\r?\n/g,'<br>');
+  const template=document.createElement('template');
+  template.innerHTML=raw;
+  const allowed=new Set(['BR','B','STRONG','I','EM','U','S','STRIKE','DEL','P','DIV','SPAN','UL','OL','LI','TABLE','THEAD','TBODY','TFOOT','TR','TH','TD','IMG']);
+  const walker=document.createTreeWalker(template.content,NodeFilter.SHOW_ELEMENT);
+  const elements=[];let node;
+  while(node=walker.nextNode())elements.push(node);
+  elements.forEach(element=>{
+    if(!allowed.has(element.tagName)){
+      const parent=element.parentNode;
+      while(element.firstChild)parent?.insertBefore(element.firstChild,element);
+      element.remove();
+      return;
+    }
+    const summaryImageId=element.tagName==='IMG'?Number(element.getAttribute('data-summary-image-id')):0;
+    Array.from(element.attributes).forEach(attribute=>element.removeAttribute(attribute.name));
+    if(element.tagName==='IMG'){
+      const imageId=summaryImageId;
+      if(!Number.isInteger(imageId)||imageId<=0){element.remove();return;}
+      element.setAttribute('data-summary-image-id',String(imageId));
+      element.setAttribute('src',`/api/summary-images/${imageId}/content`);
+      element.setAttribute('class','rich-content-image');
+      element.setAttribute('alt','图片');
+    }
+  });
+  return template.innerHTML;
+}
+
+function summaryContentHtml(value){
+  const raw=(value??'').toString();
+  return isRichTextValue(raw)?sanitizeSummaryHtml(raw):escapeHtml(raw).replace(/\r?\n/g,'<br>');
+}
+
+function summaryImageIdsFromHtml(value){
+  const template=document.createElement('template');
+  template.innerHTML=value||'';
+  return new Set(Array.from(template.content.querySelectorAll('img[data-summary-image-id]'))
+    .map(image=>Number(image.dataset.summaryImageId)).filter(id=>Number.isInteger(id)&&id>0));
+}
+
 function requirementTableContentHtml(rows){
   const data=Array.isArray(rows)&&rows.length?rows:requirementDefaultTable();
   return `<table class="requirement-memo-table"><tbody>${data.map(row=>`<tr>${(row||[]).map(cell=>`<td>${escapeHtml(cell??'')}</td>`).join('')}</tr>`).join('')}</tbody></table><p><br></p>`;
@@ -794,6 +836,33 @@ async function uploadRequirementImages(id,files){
   }
   if(!response.ok)throw new Error(result.message||'需求图片上传失败');
   return result.data||[];
+}
+
+async function uploadSummaryImages(id,files){
+  if(!files.length)return [];
+  const form=new FormData();files.forEach(file=>form.append('images',file));
+  const response=await fetch(`/api/summary-sections/${id}/images`,{method:'POST',body:form});
+  const result=await response.json().catch(()=>({}));
+  if(!response.ok)throw new Error(result.message||'总结图片上传失败');
+  return result.data||[];
+}
+
+async function handlePastedSummaryImages(files,target,selectionRange){
+  const item=target?.closest?.('.summary-custom-item');
+  const sectionId=Number(item?.dataset?.summarySectionId);
+  const richTarget=target?.isContentEditable?target:target?.closest?.('[contenteditable="true"]');
+  if(!sectionId||!richTarget||!files.length)return;
+  try{
+    const uploaded=await uploadSummaryImages(sectionId,files);
+    const imageIds=new Set((item.dataset.summaryImageIds||'').split(',').map(Number).filter(id=>Number.isInteger(id)&&id>0));
+    for(const image of uploaded){
+      insertImageAtCaret(richTarget,image.content_url||`/api/summary-images/${image.id}/content`,image.id,null,selectionRange,'data-summary-image-id');
+      selectionRange=captureRichSelection(richTarget);
+      imageIds.add(Number(image.id));
+    }
+    item.dataset.summaryImageIds=Array.from(imageIds).join(',');
+    showToast('图片已粘贴到自定义总结');
+  }catch(err){showToast(err.message,'error');}
 }
 
 async function uploadRequirementFiles(id,files){
@@ -994,6 +1063,16 @@ async function loadColumns(){
 }
 function visibleColumns(){return state.columns.filter(c=>c.is_visible);}
 
+function updateStickyHeaderState(){
+  const enabled=Boolean(state.currentVersion?.sticky_header);
+  $('#table-wrapper')?.classList.toggle('sticky-header-enabled',enabled);
+  const toggle=$('#sticky-header-toggle');
+  if(toggle){
+    toggle.checked=enabled;
+    toggle.disabled=state.currentUser?.can_write!==true||!state.currentVersion;
+  }
+}
+
 function applyPendingColumnWidths(columns){
   return (columns||[]).map(column=>{
     const pending=state.pendingColumnWidths[Number(column.id)];
@@ -1166,17 +1245,18 @@ function renderSummaryModal(d){
   const customSectionsHtml=`
     <div class="summary-custom-editor">
       <div class="summary-custom-heading"><strong>自定义总结</strong><span>可填写“风险”“遗留问题”等标题和内容，保存后会保留在当前版本总结中。</span></div>
-      ${customSections.length?customSections.map(section=>`<div class="summary-custom-item" data-summary-section-id="${Number(section.id)}">
-        <div class="summary-custom-fields"><input class="summary-custom-title" value="${escapeHtml(section.title||'自定义总结')}" placeholder="总结标题，例如：风险"><textarea class="summary-custom-content-input" rows="3" placeholder="每行填写一条内容，保存后会自动编号">${escapeHtml(section.content||'')}</textarea></div>
+      ${customSections.length?customSections.map(section=>`<div class="summary-custom-item" data-summary-section-id="${Number(section.id)}" data-summary-image-ids="${(section.images||[]).map(image=>Number(image.id)).join(',')}">
+        <div class="summary-custom-fields"><input class="summary-custom-title" value="${escapeHtml(section.title||'自定义总结')}" placeholder="总结标题，例如：风险"><div class="summary-custom-content-input rich-editor" contenteditable="true" role="textbox" data-placeholder="每行填写一条内容，也可以直接粘贴图片">${summaryContentHtml(section.content||'')}</div></div>
         <div class="summary-custom-actions"><button type="button" class="secondary summary-custom-save">保存</button><button type="button" class="danger summary-custom-delete">删除</button></div>
       </div>`).join(''):'<p class="empty summary-custom-empty">暂无自定义总结项</p>'}
       <button type="button" class="secondary" id="summary-custom-add">新增自定义总结</button>
     </div>`;
   const renderCustomSections=sections=>sections.map(section=>{
-    const lines=customSummaryLines(section.content);
+    const lines=customSummaryLines(richTextPlainText(section.content));
+    const contentHtml=summaryContentHtml(section.content);
     return `<div class="summary-section summary-custom-result">
       <h4>${escapeHtml(section.title||'自定义总结')}（${lines.length}）</h4>
-      ${lines.length?'<ol>'+lines.map(line=>`<li>${escapeHtml(line)}</li>`).join('')+'</ol>':'<p class="empty">无</p>'}
+      ${lines.length?`<div class="summary-custom-result-content">${contentHtml}</div>`:'<p class="empty">无</p>'}
     </div>`;
   }).join('');
   body.innerHTML=`
@@ -1221,10 +1301,14 @@ function renderSummaryModal(d){
     const sectionId=Number(item.dataset.summarySectionId);
     item.querySelector('.summary-custom-save')?.addEventListener('click',async()=>{
       const title=item.querySelector('.summary-custom-title')?.value.trim()||'';
-      const content=item.querySelector('.summary-custom-content-input')?.value||'';
+      const editor=item.querySelector('.summary-custom-content-input');
+      const content=editor?sanitizeSummaryHtml(editor.innerHTML):'';
+      const currentImageIds=summaryImageIdsFromHtml(content);
+      const previousImageIds=new Set((item.dataset.summaryImageIds||'').split(',').map(Number).filter(id=>Number.isInteger(id)&&id>0));
       if(!title){showToast('总结标题不能为空','error');return;}
       try{
         await api(`/api/summary-sections/${sectionId}`,{method:'PUT',body:JSON.stringify({title,content})});
+        for(const imageId of previousImageIds){if(!currentImageIds.has(imageId))await api(`/api/summary-images/${imageId}`,{method:'DELETE'});}
         await rerenderLatestSummary();
         showToast('自定义总结已保存');
       }catch(err){showToast(err.message,'error');}
@@ -1295,6 +1379,7 @@ function applyCaseRowHeightStyle(tr,height){
 }
 
 function renderTable(){
+  updateStickyHeaderState();
   if(state.quickAddRow){renderQuickAddRows();updateMergeButtonUI();return;}
   const quickActions=$('#quick-add-actions');
   if(quickActions)quickActions.style.display='none';
@@ -1783,11 +1868,15 @@ function renderCellContent(c,tc,rowspan=1,valueOverride){
     return `<td data-key="${escapeHtml(c.key)}" data-case="${tc.id}" class="${rowspan>1?'merged-cell ':''}${state.mergeMode?'merge-selectable ':''}${selected?'merge-anchor':''}" style="text-align:${align};vertical-align:middle"${rowspan>1?` rowspan="${rowspan}"`:''}${selectAttr}><select class="status-select status-${escapeHtml(displayStatus)}" style="color:${statusColor};text-align:${align}" onchange="updateStatus(${tc.id},this.value,this)"${readonlyAttr}>${STATUS_LIST.map(s=>`<option value="${escapeHtml(s)}" ${displayStatus===s?'selected':''}>${escapeHtml(s)}</option>`).join('')}</select></td>`;
   }
   let val=valueOverride===undefined?getCaseColumnValue(tc,c):valueOverride;if(c.key==='custom_fields'&&valueOverride===undefined){const custom=tc.custom_fields||{};val=Object.values(custom).join(' ');}
+  const moduleMerged=c.key==='module'&&rowspan>1;
+  const cellAlign=moduleMerged?'center':columnTextAlign(c);
   const isRich=isRichTextValue(val);
   const str=escapeHtml(isRich?richTextPlainText(val):val);
-  const contentHtml=isRich?richTextHtml(val,columnTextAlign(c)):str.replace(/\n/g,'<br>');
+  const contentHtml=isRich?richTextHtml(val,cellAlign):str.replace(/\n/g,'<br>');
   const mergeAttr=rowspan>1?` rowspan="${rowspan}"`:'';
-  const mergeClass=rowspan>1?'merged-cell ':'';
+  const mergedModuleClass=c.key==='module'&&rowspan>1?' merged-module-cell':'';
+  const mergeClass=`${rowspan>1?'merged-cell ':''}${mergedModuleClass}`;
+  const renderedContent=moduleMerged?`<div class="merged-module-content">${contentHtml}</div>`:contentHtml;
   const multiline=c.key==='steps'||c.key==='remark'||c.key==='precondition'||c.key==='expected_result'||!c.is_system;
   let interaction='';
   if(state.mergeMode){
@@ -1795,7 +1884,7 @@ function renderCellContent(c,tc,rowspan=1,valueOverride){
   }else if(state.editMode){
     interaction=` onclick="queueCellEdit(this,'${escapeHtml(c.key)}',${tc.id})" ondblclick="openCellEditorFromDoubleClick(event,this,'${escapeHtml(c.key)}',${tc.id})"`;
   }
-  return `<td data-key="${escapeHtml(c.key)}" data-case="${tc.id}" class="${mergeClass}${state.mergeMode?'merge-selectable ':''}${selected?'merge-anchor ':''}cell-text ${multiline?'multiline':''} ${c.key==='remark'?'rich-cell':''}" style="text-align:${columnTextAlign(c)}"${mergeAttr}${interaction} title="${str}">${contentHtml}</td>`;
+  return `<td data-key="${escapeHtml(c.key)}" data-case="${tc.id}" class="${mergeClass}${state.mergeMode?'merge-selectable ':''}${selected?'merge-anchor ':''}cell-text ${multiline?'multiline':''} ${c.key==='remark'?'rich-cell':''}" style="text-align:${cellAlign}"${mergeAttr}${interaction} title="${str}">${renderedContent}</td>`;
 }
 
 function updateMergeButtonUI(){
@@ -2096,7 +2185,11 @@ async function commitInlineCellEdit(editing,reload=true){
       await api(`/api/cases/${caseId}`,{method:'PUT',body:JSON.stringify(payload)});
     }
     if(key==='remark')await cleanupRemovedEmbeddedImages(caseId,oldVal,value,editing.uploadedImageIds);
-    if(reload)await loadCases();
+    if(reload){
+      // 数字求和列保存后同时刷新用例和统计，否则列标题会继续显示旧的合计值。
+      if(col.aggregate_type==='sum')await Promise.all([loadCases(),loadStats()]);
+      else await loadCases();
+    }
   }catch(err){
     showToast(err.message,'error');
     if(state.inlineEditing===null)renderTable();
@@ -2896,6 +2989,7 @@ let draggedColumnItem=null;
 
 function openColumnModal(){
   const body=$('#column-form-body');
+  updateStickyHeaderState();
   const systemOptions=state.columns.filter(c=>c.is_system).map(c=>`<option value="${escapeHtml(c.key)}">转为“${escapeHtml(c.name)}”</option>`).join('');
   body.innerHTML=state.columns.map((c,idx)=>`
     <div class="column-setting-item" draggable="true" data-id="${c.id}" data-key="${escapeHtml(c.key)}" data-system="${c.is_system?'true':'false'}" data-idx="${idx}">
@@ -2909,7 +3003,8 @@ function openColumnModal(){
       ${c.is_system?'<span class="tag">系统列</span>':`<span class="tag custom-tag">${c.aggregate_type==='sum'?'数字求和列':'自定义列'}</span>`}
       ${state.editMode&&c.is_system&&c.key==='priority'?`<label class="priority-mode-setting">显示方式<select class="priority-display-mode" data-id="${c.id}" aria-label="优先级显示方式"><option value="codes" ${priorityMode(c)==='codes'?'selected':''}>P0 / P1 / P2 / P3</option><option value="levels" ${priorityMode(c)==='levels'?'selected':''}>重要 / 高 / 中 / 低</option></select></label>`:''}
       ${state.editMode&&c.is_system&&c.key==='case_no'?`<button class="secondary reset-column-number-btn" onclick="resetCaseNumbers()">重置编号</button>`:''}
-      ${state.editMode&&c.is_system&&c.key==='status'?`<button class="secondary reset-column-status-btn" onclick="resetCaseStatus()">重置测试结果</button>`:''}
+      ${state.editMode&&c.is_system&&c.key==='module'?`<button class="secondary merge-module-btn" onclick="mergeModuleCells()" title="只合并当前版本中连续且名称相同的模块">模块合并</button>`:''}
+      ${state.editMode&&c.is_system&&c.key==='status'?`<button class="secondary reset-column-status-btn" onclick="openResetStatusModal()">重置测试结果</button>`:''}
       ${state.editMode&&((c.is_system&&c.key!=='case_no'&&c.key!=='status')||!c.is_system)?`<button class="danger clear-column-btn" onclick="clearCaseColumn(${c.id})">清空列</button>`:''}
       ${!c.is_system&&state.editMode?`<select class="convert-system-select" onchange="convertColumnToSystem(${c.id},this.value)"><option value="">转为系统列…</option>${systemOptions}</select>`:''}
       ${!c.is_system&&state.editMode?`<button class="danger" onclick="removeCustomColumn(${c.id})">删除</button>`:''}
@@ -2918,13 +3013,46 @@ function openColumnModal(){
   openModal('#column-modal');
 }
 
+function openResetStatusModal(){
+  if(!state.currentProject||!state.currentVersion){showToast('请先选择项目和版本','error');return;}
+  const options=$('#reset-status-options');
+  if(!options)return;
+  options.innerHTML=STATUS_LIST.map(status=>`
+    <label class="reset-status-option">
+      <input type="checkbox" name="reset-status-option" value="${escapeHtml(status)}">
+      <span class="status-dot status-dot-${escapeHtml(status)}"></span>
+      <span>${escapeHtml(status)}</span>
+    </label>`).join('');
+  openModal('#reset-status-modal');
+}
+
 async function resetCaseStatus(){
   if(!state.currentProject||!state.currentVersion){showToast('请先选择项目和版本','error');return;}
-  if(!confirm('确定将当前版本全部用例的执行结果重置为“未执行”吗？'))return;
+  const statuses=Array.from(document.querySelectorAll('input[name="reset-status-option"]:checked'))
+    .map(input=>input.value)
+    .filter(status=>STATUS_LIST.includes(status));
+  const scopeLabel=statuses.length?statuses.join('、'):'全部';
+  closeModal('#reset-status-modal');
+  if(!confirm(`确定将当前版本${scopeLabel==='全部'?'全部用例':`执行结果为“${scopeLabel}”的用例`}重置为“未执行”吗？`))return;
   try{
-    const res=await api(`/api/projects/${state.currentProject.id}/versions/${state.currentVersion.id}/reset-status`,{method:'POST'});
+    const res=await api(`/api/projects/${state.currentProject.id}/versions/${state.currentVersion.id}/reset-status`,{
+      method:'POST',
+      body:JSON.stringify({statuses}),
+    });
     await Promise.all([loadCases(),loadStats()]);
     showToast(`已重置 ${res.data?.reset||0} 条用例的测试结果`);
+  }catch(err){showToast(err.message,'error');}
+}
+
+async function mergeModuleCells(){
+  if(!state.currentProject||!state.currentVersion){showToast('请先选择项目和版本','error');return;}
+  if(!confirm('确定按当前版本的用例顺序合并连续且名称相同的模块吗？相同模块被其他模块分隔时不会跨行合并。'))return;
+  try{
+    const res=await api(`/api/projects/${state.currentProject.id}/versions/${state.currentVersion.id}/merges/module`,{method:'POST'});
+    await loadCases();
+    openColumnModal();
+    const mergedGroups=Number(res.data?.merged_groups||0);
+    showToast(mergedGroups?`已合并 ${mergedGroups} 组模块`:'没有找到可合并的连续同名模块');
   }catch(err){showToast(err.message,'error');}
 }
 
@@ -2996,6 +3124,14 @@ async function saveColumnSettings(){
     for(const select of $$('.priority-display-mode')){
       await api(`/api/columns/${select.dataset.id}`,{method:'PUT',body:JSON.stringify({priority_mode:select.value})});
     }
+    const stickyToggle=$('#sticky-header-toggle');
+    if(stickyToggle&&state.currentVersion){
+      const res=await api(`/api/projects/${state.currentProject.id}/versions/${state.currentVersion.id}/sticky-header`,{
+        method:'PUT',
+        body:JSON.stringify({sticky_header:stickyToggle.checked}),
+      });
+      if(Number(state.currentVersion.id)===Number(res.data?.id))state.currentVersion=res.data;
+    }
     await loadColumns();
     renderTable();
     closeModal('#column-modal');
@@ -3035,7 +3171,7 @@ async function addSumColumn(){
 async function removeCustomColumn(id){if(!confirm('删除该列会清空所有用例中对应字段的数据，确定继续？'))return;try{await api(`/api/columns/${id}`,{method:'DELETE'});await loadColumns();openColumnModal();renderTable();showToast('列已删除');}catch(err){showToast(err.message,'error');}}
 
 function openImportModal(){
-  if(!state.currentProject||!state.currentVersion){showToast('请先选择项目和版本，再导入 Excel','error');return;}
+  if(!state.currentProject||!state.currentVersion){showToast('请先选择项目和版本，再导入 Excel/CSV','error');return;}
   const bottomOption=document.querySelector('input[name="import-position"][value="bottom"]');
   if(bottomOption)bottomOption.checked=true;
   openModal('#import-modal');$('#import-progress').style.width='0%';$('#import-progress').textContent='';$('#import-result').textContent='';
@@ -3045,7 +3181,7 @@ dropzone.addEventListener('drop',e=>{const files=e.dataTransfer.files;if(files.l
 dropzone.addEventListener('click',()=>$('#import-file').click());
 $('#import-file').addEventListener('change',e=>{if(e.target.files.length)uploadExcel(e.target.files[0]);});
 async function uploadExcel(file){
-  if(!state.currentProject||!state.currentVersion){showToast('请先选择项目和版本，再导入 Excel','error');return;}
+  if(!state.currentProject||!state.currentVersion){showToast('请先选择项目和版本，再导入 Excel/CSV','error');return;}
   const importPosition=document.querySelector('input[name="import-position"]:checked')?.value||'bottom';
   const importPositionName=importPosition==='top'?'顶部':'底部';
   $('#import-progress').style.width='10%';$('#import-progress').textContent='解析中...';const form=new FormData();form.append('file',file);form.append('import_position',importPosition);
@@ -3475,7 +3611,8 @@ function setupPasteHandler(){
     const target=e.target?.closest?.('[contenteditable="true"]')||e.target;
     const inlineEditor=target?.classList?.contains('inline-cell-editor');
     const requirementEditor=target?.id==='requirement-content-editor';
-    if(!modal.classList.contains('active')&&!cellModal.classList.contains('active')&&!requirementEditor&&!inlineEditor)return;
+    const summaryEditor=target?.classList?.contains('summary-custom-content-input');
+    if(!modal.classList.contains('active')&&!cellModal.classList.contains('active')&&!requirementEditor&&!summaryEditor&&!inlineEditor)return;
     // input/textarea 保持浏览器默认粘贴行为；这里只处理富文本编辑器。
     if(!target?.isContentEditable)return;
     let selectionRange=captureRichSelection(target);
@@ -3489,12 +3626,17 @@ function setupPasteHandler(){
     const imagePlaceholder=/^\s*\[图片\]\s*$/.test(plainText);
     const mayContainImage=imageFiles.length||imagePlaceholder||clipboardTypes.some(type=>type.startsWith('image/'));
     const mayContainFile=requirementEditor&&ordinaryFiles.length;
-    if(ordinaryFiles.length&&!requirementEditor){
+    if(ordinaryFiles.length&&!requirementEditor&&!summaryEditor){
       e.preventDefault();
       showToast('普通文件请粘贴到需求记录，当前用例正文只支持图片。','error');
       return;
     }
-    if(mayContainImage&&!canPasteCaseImage(target)){
+    if(ordinaryFiles.length&&summaryEditor){
+      e.preventDefault();
+      showToast('自定义总结目前只支持粘贴图片，请将其他文件粘贴到需求记录。','error');
+      return;
+    }
+    if(mayContainImage&&!summaryEditor&&!canPasteCaseImage(target)){
       e.preventDefault();
       showImagePasteHint(target);
       return;
@@ -3521,12 +3663,25 @@ function setupPasteHandler(){
     removeImagePlaceholder(target);
     if(requirementEditor){
       await handlePastedRequirementFiles([...imageFiles,...ordinaryFiles],target,selectionRange);
+    }else if(summaryEditor){
+      await handlePastedSummaryImages(imageFiles,target,selectionRange);
     }else{
       await handlePastedImages(imageFiles,target,selectionRange);
     }
   },true);
 }
 setupPasteHandler();
+function isCaseClipboardShortcutContext(event){
+  const target=event?.target;
+  // 项目/版本复制属于左侧导航操作，不能被用例剪贴板快捷键拦截。
+  // 点击用例首列后会记录粘贴目标，即使 td 本身没有焦点，也允许继续粘贴。
+  if(target?.closest?.('#project-list,#version-context-menu,#version-copy-project-menu')
+    ||document.querySelector('#version-context-menu,#version-copy-project-menu'))return false;
+  return Boolean(
+    target?.closest?.('#case-table')
+    || state.casePasteTargetId
+  );
+}
 document.addEventListener('keydown',e=>{
   const key=e.key.toLowerCase();
   const target=e.target;
@@ -3534,7 +3689,8 @@ document.addEventListener('keydown',e=>{
   const textEditing=Boolean(target?.isContentEditable)
     || (['INPUT','TEXTAREA','SELECT'].includes(tag)&&target.type!=='checkbox');
   if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&!e.altKey&&!textEditing&&['c','x','v'].includes(key)
-      &&state.editMode&&state.currentUser?.can_write===true){
+      &&state.editMode&&state.currentUser?.can_write===true
+      &&isCaseClipboardShortcutContext(e)){
     e.preventDefault();
     if(key==='c')captureSelectedCasesToClipboard('copy');
     else if(key==='x')captureSelectedCasesToClipboard('cut');
@@ -3651,6 +3807,7 @@ $('#btn-batch-delete').onclick=deleteSelectedCases;
 $('#btn-save-quick-add').onclick=saveQuickRows;
 $('#btn-cancel-quick-add').onclick=cancelQuickRow;
 $('#save-requirement-btn').onclick=saveRequirement;
+$('#confirm-reset-status-selection-btn').onclick=resetCaseStatus;
 function updateEditModeUI(){
   const toggle=$('#edit-mode-toggle');
   if(toggle){

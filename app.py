@@ -2,6 +2,7 @@ import os
 import io
 import json
 import base64
+import csv
 import html
 import mimetypes
 import re
@@ -10,6 +11,7 @@ import logging
 import sys
 import threading
 import time
+import unicodedata
 from decimal import Decimal, InvalidOperation
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
@@ -39,7 +41,7 @@ from openpyxl.worksheet.cell_range import CellRange
 import config
 from models import (
     db, Project, Version, CustomColumn, TestCase, CaseImage, CaseMerge,
-    Requirement, RequirementImage, RequirementFile, SummarySection,
+    Requirement, RequirementImage, RequirementFile, SummarySection, SummarySectionImage,
     Role, User, SYSTEM_COLUMNS, STATUS_LIST, PRIORITY_DISPLAY_MODES,
     normalize_case_image_markup,
 )
@@ -133,6 +135,7 @@ def migrate_auth_schema():
             ('users', 'data_scope', "VARCHAR(100) NOT NULL DEFAULT 'shared'"),
             ('projects', 'sort_order', 'INT NOT NULL DEFAULT 0'),
             ('projects', 'data_scope', "VARCHAR(100) NOT NULL DEFAULT 'shared'"),
+            ('versions', 'sticky_header', 'TINYINT(1) NOT NULL DEFAULT 0'),
         ):
             try:
                 conn.execute(text(f'ALTER TABLE {table} ADD COLUMN {column} {definition}'))
@@ -409,6 +412,10 @@ def request_is_outside_data_scope(user):
     if args.get('requirement_image_id') is not None:
         image = db.session.get(RequirementImage, args['requirement_image_id'])
         if image and not project_is_accessible(image.requirement.version.project, user):
+            return True
+    if args.get('summary_image_id') is not None:
+        image = db.session.get(SummarySectionImage, args['summary_image_id'])
+        if image and not project_is_accessible(image.summary_section.version.project, user):
             return True
     if args.get('file_id') is not None:
         file_record = db.session.get(RequirementFile, args['file_id'])
@@ -714,21 +721,34 @@ def copy_version(project_id, version_id):
     new_version = Version(
         project_id=target_project.id,
         version_name=name,
-        sort_order=(max_order if max_order is not None else -1) + 1
+        sort_order=(max_order if max_order is not None else -1) + 1,
+        sticky_header=bool(source.sticky_header),
     )
     try:
         db.session.add(new_version)
         db.session.flush()
+        summary_image_replacements = []
         for source_section in SummarySection.query.filter_by(
                 project_id=source_project.id, version_id=source.id
         ).order_by(SummarySection.sort_order.asc(), SummarySection.id.asc()).all():
-            db.session.add(SummarySection(
+            copied_section = SummarySection(
                 project_id=target_project.id,
                 version_id=new_version.id,
                 title=source_section.title,
                 content=source_section.content,
                 sort_order=source_section.sort_order,
-            ))
+            )
+            db.session.add(copied_section)
+            db.session.flush()
+            for source_image in source_section.images:
+                copied_image = SummarySectionImage(
+                    summary_section_id=copied_section.id,
+                    filename=source_image.filename,
+                    image_data=bytes(source_image.image_data or b''),
+                    mime_type=source_image.mime_type or 'application/octet-stream',
+                )
+                db.session.add(copied_image)
+                summary_image_replacements.append((copied_section, source_image, copied_image))
         for source_column in query_version_columns(source_project.id, source.id):
                 db.session.add(CustomColumn(
                 project_id=target_project.id,
@@ -782,6 +802,21 @@ def copy_version(project_id, version_id):
                 image_replacements.append((copied_case, source_image, copied_image))
 
         db.session.flush()
+        for copied_section, source_image, copied_image in summary_image_replacements:
+            copied_content = copied_section.content or ''
+            copied_content = re.sub(
+                r'(data-summary-image-id\s*=\s*["\'])' + str(source_image.id) + r'(["\'])',
+                lambda match: match.group(1) + str(copied_image.id) + match.group(2),
+                copied_content,
+                flags=re.IGNORECASE,
+            )
+            copied_content = re.sub(
+                r'(/api/summary-images/)' + str(source_image.id) + r'(/content\b)',
+                lambda match: match.group(1) + str(copied_image.id) + match.group(2),
+                copied_content,
+                flags=re.IGNORECASE,
+            )
+            copied_section.content = copied_content
         # 图片可能位于自定义列，不只是备注列；复制版本时统一修正所有字段。
         for copied_case in [case for case in TestCase.query.filter_by(
                 project_id=target_project.id, version_id=new_version.id).all()]:
@@ -933,6 +968,25 @@ def update_version(project_id, version_id):
     ).first():
         return jsonify({'success': False, 'message': '该项目下版本名已存在'}), 400
     version.version_name = name
+    db.session.commit()
+    return jsonify({'success': True, 'data': version.to_dict()})
+
+
+@app.route('/api/projects/<int:project_id>/versions/<int:version_id>/sticky-header', methods=['PUT'])
+def update_version_sticky_header(project_id, version_id):
+    """保存当前版本的列标题固定开关。
+
+    这是列设置的一部分，普通可编辑账号也需要能够修改，因此不复用
+    仅管理员可用的版本名称编辑接口。
+    """
+    version = Version.query.filter_by(id=version_id, project_id=project_id).first_or_404()
+    data = request.json or {}
+    if 'sticky_header' not in data:
+        return jsonify({'success': False, 'message': '列标题固定设置不能为空'}), 400
+    value = data.get('sticky_header')
+    if isinstance(value, str):
+        value = value.strip().lower() in {'1', 'true', 'yes', 'on'}
+    version.sticky_header = bool(value)
     db.session.commit()
     return jsonify({'success': True, 'data': version.to_dict()})
 
@@ -1385,6 +1439,71 @@ def delete_merge(merge_id):
     normalize_case_order(project_id, version_id, reset_numbers=True)
     db.session.commit()
     return jsonify({'success': True})
+
+
+@app.route('/api/projects/<int:project_id>/versions/<int:version_id>/merges/module', methods=['POST'])
+def merge_same_modules(project_id, version_id):
+    """按当前版本列表顺序合并连续且同名的模块单元格。
+
+    这是版本级操作，只重建 ``module`` 列的合并记录。相同模块名如果被其他模块
+    分隔，不会跨行合并；空模块也不会被合并。重复点击按钮会先清理旧的模块合并，
+    再按当前用例顺序重新计算，避免插入/排序后残留旧范围。
+    """
+    version = Version.query.filter_by(id=version_id, project_id=project_id).first_or_404()
+    init_system_columns(project_id, version_id)
+    module_column = CustomColumn.query.filter_by(
+        project_id=project_id, version_id=version_id,
+        key='module', is_system=True,
+    ).first()
+    if not module_column:
+        return jsonify({'success': False, 'message': '当前版本不存在模块系统列'}), 400
+
+    old_merges = CaseMerge.query.filter_by(
+        project_id=project_id, version_id=version_id, column_key='module'
+    ).all()
+    for merge in old_merges:
+        db.session.delete(merge)
+    db.session.flush()
+
+    cases = TestCase.query.filter_by(
+        project_id=project_id, version_id=version.id
+    ).order_by(TestCase.sort_order.asc(), TestCase.id.asc()).all()
+
+    def module_key(case):
+        # 模块列虽然通常是纯文本，但历史数据可能带有简单 HTML 格式；按实际显示文本
+        # 比较，避免同一模块因编辑器标签不同而无法自动合并。
+        value = re.sub(r'<[^>]+>', ' ', str(case.module or ''))
+        return ' '.join(html.unescape(value).split())
+
+    groups = []
+    current_group = []
+    previous_key = ''
+    for case in cases:
+        current_key = module_key(case)
+        if current_key and current_group and current_key == previous_key:
+            current_group.append(case)
+            continue
+        if len(current_group) >= 2:
+            groups.append(current_group)
+        current_group = [case] if current_key else []
+        previous_key = current_key
+    if len(current_group) >= 2:
+        groups.append(current_group)
+
+    for group in groups:
+        merge = CaseMerge(
+            project_id=project_id,
+            version_id=version_id,
+            column_key='module',
+        )
+        merge.set_case_ids([case.id for case in group])
+        db.session.add(merge)
+    db.session.commit()
+    return jsonify({'success': True, 'data': {
+        'merged_groups': len(groups),
+        'merged_cases': sum(len(group) for group in groups),
+        'cleared_merges': len(old_merges),
+    }})
 
 
 def _case_display_sort_key(case):
@@ -1917,15 +2036,33 @@ def reset_case_numbers(project_id, version_id):
 
 @app.route('/api/projects/<int:project_id>/versions/<int:version_id>/reset-status', methods=['POST'])
 def reset_case_status(project_id, version_id):
-    """将一个版本内所有用例的执行结果重置为未执行。"""
+    """按指定执行结果重置用例；不传状态时重置当前版本全部用例。"""
     version = Version.query.filter_by(id=version_id, project_id=project_id).first()
     if not version:
         return jsonify({'success': False, 'message': '项目或版本不存在'}), 404
-    cases = TestCase.query.filter_by(project_id=project_id, version_id=version_id).all()
+    data = request.get_json(silent=True) or {}
+    raw_statuses = data.get('statuses')
+    if raw_statuses is None or raw_statuses == []:
+        statuses = []
+        cases = TestCase.query.filter_by(
+            project_id=project_id, version_id=version_id
+        ).all()
+    elif isinstance(raw_statuses, list):
+        statuses = [str(status).strip() for status in raw_statuses if str(status).strip()]
+        invalid = [status for status in statuses if status not in STATUS_LIST]
+        if invalid:
+            return jsonify({'success': False, 'message': '执行结果筛选值无效'}), 400
+        cases = TestCase.query.filter(
+            TestCase.project_id == project_id,
+            TestCase.version_id == version_id,
+            TestCase.status.in_(statuses),
+        ).all()
+    else:
+        return jsonify({'success': False, 'message': '执行结果筛选值格式无效'}), 400
     for case in cases:
         case.status = '' if title_has_strikethrough(case.title) else '未执行'
     db.session.commit()
-    return jsonify({'success': True, 'data': {'reset': len(cases)}})
+    return jsonify({'success': True, 'data': {'reset': len(cases), 'statuses': statuses}})
 
 
 @app.route('/api/projects/<int:project_id>/versions/<int:version_id>/columns/<int:column_id>/clear', methods=['POST'])
@@ -2955,6 +3092,93 @@ def delete_summary_section(summary_section_id):
     return jsonify({'success': True})
 
 
+@app.route('/api/summary-sections/<int:summary_section_id>/images', methods=['POST'])
+def upload_summary_section_images(summary_section_id):
+    """保存自定义总结中粘贴的图片。"""
+    section = SummarySection.query.get_or_404(summary_section_id)
+    files = request.files.getlist('images') or request.files.getlist('file')
+    if not files:
+        return jsonify({'success': False, 'message': '未上传图片'}), 400
+    created = []
+    for file in files:
+        image_data = file.read()
+        mime_type = detect_image_mime(image_data, file.mimetype, file.filename)
+        if not image_data or not mime_type.startswith('image/'):
+            continue
+        image = SummarySectionImage(
+            summary_section_id=section.id,
+            filename=secure_filename(file.filename or '总结图片') or '总结图片',
+            image_data=image_data,
+            mime_type=mime_type,
+        )
+        db.session.add(image)
+        created.append(image)
+    if not created:
+        return jsonify({'success': False, 'message': '未找到有效图片'}), 400
+    db.session.commit()
+    return jsonify({'success': True, 'data': [image.to_dict() for image in created]})
+
+
+@app.route('/api/summary-images/<int:summary_image_id>/content', methods=['GET'])
+def get_summary_image_content(summary_image_id):
+    image = SummarySectionImage.query.get_or_404(summary_image_id)
+    return send_file(
+        io.BytesIO(bytes(image.image_data)),
+        mimetype=detect_image_mime(image.image_data, image.mime_type, image.filename),
+    )
+
+
+@app.route('/api/summary-images/<int:summary_image_id>', methods=['DELETE'])
+def delete_summary_image(summary_image_id):
+    image = SummarySectionImage.query.get_or_404(summary_image_id)
+    db.session.delete(image)
+    db.session.commit()
+    return jsonify({'success': True})
+
+
+def summary_section_content_html(section):
+    """将自定义总结正文转换为安全 HTML，并把图片内嵌到导出结果。"""
+    raw = str(section.get('content') or '')
+    image_map = {
+        int(image.get('id')): image
+        for image in section.get('images', [])
+        if str(image.get('id') or '').isdigit()
+    }
+
+    def replace_image(match):
+        image_id_match = re.search(
+            r'data-summary-image-id\s*=\s*["\'](\d+)["\']',
+            match.group(0), flags=re.IGNORECASE
+        )
+        if not image_id_match:
+            return ''
+        image_info = image_map.get(int(image_id_match.group(1)))
+        if not image_info:
+            return ''
+        image = db.session.get(SummarySectionImage, int(image_info['id']))
+        if not image or not image.image_data:
+            return ''
+        mime = html.escape(
+            detect_image_mime(image.image_data, image.mime_type, image.filename),
+            quote=True,
+        )
+        encoded = base64.b64encode(bytes(image.image_data)).decode('ascii')
+        return f'<img src="data:{mime};base64,{encoded}" alt="图片">'
+
+    raw = re.sub(r'<img\b[^>]*>', replace_image, raw, flags=re.IGNORECASE)
+    raw = re.sub(r'<(?:script|style|iframe|object|embed|link)\b[^>]*>.*?</(?:script|style|iframe|object|embed|link)>', '', raw, flags=re.IGNORECASE | re.DOTALL)
+    allowed = {'br', 'b', 'strong', 'i', 'em', 'u', 's', 'strike', 'del', 'p', 'div', 'span', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'img'}
+
+    def keep_tag(match):
+        closing = bool(match.group(1))
+        name = match.group(2).lower()
+        if name not in allowed:
+            return ''
+        return f'</{name}>' if closing else f'<{name}>'
+
+    return re.sub(r'<\s*(/?)\s*([a-zA-Z][a-zA-Z0-9]*)\b[^>]*>', keep_tag, raw)
+
+
 def summary_export_html(project, version, data, show_images):
     """生成自包含总结 HTML；图片直接使用数据库二进制转成 data URI。"""
     sections = (
@@ -2998,12 +3222,10 @@ def summary_export_html(project, version, data, show_images):
     custom_blocks = []
     for section in data.get('custom_sections', []):
         custom_title = html.escape(str(section.get('title') or '自定义总结'))
-        lines = custom_summary_lines(section.get('content'))
-        if lines:
-            content_html = '<ol>' + ''.join(
-                f'<li>{html.escape(line)}</li>' for line in lines
-            ) + '</ol>'
-        else:
+        plain_content = re.sub(r'<[^>]*>', ' ', str(section.get('content') or ''))
+        lines = custom_summary_lines(plain_content)
+        content_html = summary_section_content_html(section) if lines or section.get('images') else ''
+        if not content_html:
             content_html = '<p class="empty">无</p>'
         custom_blocks.append(
             f'<section class="custom-summary-section"><h2>{custom_title}（{len(lines)}）</h2>'
@@ -3415,38 +3637,6 @@ def safe_custom_key(name):
     return f"c_{normalized}"
 
 
-IMPORT_SYSTEM_HEADER_ALIASES = {
-    '用例编号': 'case_no',
-    '用例序号': 'case_no',
-    '编号': 'case_no',
-    'case_no': 'case_no',
-    'case no': 'case_no',
-    '模块': 'module',
-    'module': 'module',
-    '标题': 'title',
-    '用例标题': 'title',
-    'title': 'title',
-    '前置条件': 'precondition',
-    'precondition': 'precondition',
-    '步骤': 'steps',
-    '操作步骤': 'steps',
-    '测试步骤': 'steps',
-    'steps': 'steps',
-    '预期结果': 'expected_result',
-    '期望结果': 'expected_result',
-    'expected_result': 'expected_result',
-    '优先级': 'priority',
-    'priority': 'priority',
-    '执行结果': 'status',
-    '测试结果': 'status',
-    '状态': 'status',
-    'status': 'status',
-    '备注': 'remark',
-    '说明': 'remark',
-    'remark': 'remark',
-}
-
-
 def excel_value_to_text(value):
     """将 Excel 单元格值转换为适合保存到文本字段的内容。"""
     if value is None:
@@ -3456,6 +3646,112 @@ def excel_value_to_text(value):
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
     return str(value).strip()
+
+
+def normalize_import_header(value):
+    """统一 Excel 表头写法，兼容空格、换行、全角符号和 BOM。
+
+    不直接修改用户的表头显示文字，只用于匹配系统字段。例如“测试\n步骤”、
+    “测试步骤（必填）”和“test_steps”会被归一化后参与同一套别名匹配。
+    """
+    text_value = unicodedata.normalize('NFKC', excel_value_to_text(value))
+    text_value = text_value.replace('\ufeff', '').replace('\u200b', '')
+    # 模板常在系统表头后标注必填/选填，标注不属于字段名称。
+    text_value = re.sub(
+        r'[（(\[【]\s*(?:必填|选填|可选|required|optional)\s*[）)\]】]',
+        '', text_value, flags=re.IGNORECASE,
+    )
+    text_value = re.sub(r'\s+', '', text_value)
+    text_value = re.sub(r'[\\/:：._（）()【】\[\]{}<>《》]', '', text_value)
+    return text_value.casefold()
+
+
+IMPORT_SYSTEM_HEADER_ALIASES = {
+    # 用例编号
+    '用例编号': 'case_no', '用例序号': 'case_no', '测试用例编号': 'case_no',
+    '测试用例序号': 'case_no', '用例id': 'case_no', '测试用例id': 'case_no',
+    'testcaseid': 'case_no', '序号': 'case_no', '编号': 'case_no',
+    'id': 'case_no', 'no': 'case_no', 'caseno': 'case_no', 'caseid': 'case_no',
+    # 模块/标题
+    '模块': 'module', '模块名称': 'module', '功能模块': 'module', 'module': 'module',
+    '标题': 'title', '用例标题': 'title', '测试标题': 'title', '用例名称': 'title',
+    '测试用例': 'title', '测试项': 'title', '测试点': 'title', '功能点': 'title',
+    'title': 'title', 'testtitle': 'title',
+    # 前置条件/步骤
+    '前置条件': 'precondition', '前提条件': 'precondition', '前置': 'precondition',
+    'precondition': 'precondition', 'preconditions': 'precondition',
+    '步骤': 'steps', '操作步骤': 'steps', '测试步骤': 'steps', '执行步骤': 'steps',
+    '操作流程': 'steps', '测试操作': 'steps', '步骤说明': 'steps',
+    'steps': 'steps', 'action': 'steps', 'actions': 'steps', 'teststeps': 'steps',
+    # 预期结果
+    '预期结果': 'expected_result', '期望结果': 'expected_result', '预期': 'expected_result',
+    '期望': 'expected_result', '验证结果': 'expected_result',
+    'expectedresult': 'expected_result', 'expected': 'expected_result', 'expect': 'expected_result',
+    # 优先级/执行结果
+    '优先级': 'priority', '优先级别': 'priority', '级别': 'priority', 'priority': 'priority',
+    '执行结果': 'status', '测试结果': 'status', '执行状态': 'status', '测试状态': 'status',
+    '状态': 'status', 'result': 'status', 'executionresult': 'status', 'status': 'status',
+    # 备注
+    '备注': 'remark', '测试备注': 'remark', '备注信息': 'remark', '说明': 'remark',
+    '补充说明': 'remark', '其他说明': 'remark', 'remark': 'remark', 'note': 'remark',
+    'notes': 'remark', 'comment': 'remark', 'comments': 'remark',
+}
+
+# Excel/WPS 经常在最左侧增加一个勾选列。只有当整列确实都是勾选符号时才忽略，
+# 避免把用户真正名为“选择”的自定义字段误删。
+IMPORT_SELECTION_HEADERS = {
+    '□', '☐', '☑', '☒', '选择', '选择框', '勾选', '复选框', 'checkbox', 'check',
+}
+IMPORT_SELECTION_VALUES = {
+    '', '□', '☐', '☑', '☒', '■', '√', '✓', '✔', '×', 'x', 'yes', 'no', 'true', 'false',
+}
+
+
+def import_system_key(header):
+    """返回表头对应的系统字段；无法匹配时返回 None。"""
+    return IMPORT_SYSTEM_HEADER_ALIASES.get(normalize_import_header(header))
+
+
+def is_selection_value(value):
+    """判断单元格是否只是勾选框标记，而不是业务数据。"""
+    normalized = unicodedata.normalize('NFKC', excel_value_to_text(value)).casefold()
+    return normalized in IMPORT_SELECTION_VALUES
+
+
+def should_ignore_import_column(header, data_rows, index):
+    """判断是否为纯勾选列或完全空列。"""
+    header_text = excel_value_to_text(header)
+    header_key = normalize_import_header(header_text)
+    values = [
+        row[index].value if index < len(row) and hasattr(row[index], 'value') else
+        (row[index] if index < len(row) else None)
+        for row in data_rows
+    ]
+    if not header_key:
+        return all(not excel_value_to_text(value) for value in values)
+    if header_key not in {normalize_import_header(item) for item in IMPORT_SELECTION_HEADERS}:
+        return False
+    meaningful_values = [value for value in values if excel_value_to_text(value)]
+    if not meaningful_values:
+        return True
+    selection_count = sum(is_selection_value(value) for value in meaningful_values)
+    # 合并的章节标题行可能在选择列写入标题文本；只要绝大多数实际内容仍是
+    # 勾选标记，就按辅助列处理，不让这一行把整列误判成业务字段。
+    return selection_count / len(meaningful_values) >= 0.8
+
+
+def unique_import_header(header, used_headers, column_number):
+    """为重复/空表头生成稳定显示名，保证一次导入不会因重复表头直接失败。"""
+    text_value = excel_value_to_text(header)
+    if not text_value:
+        text_value = f'自定义列{column_number}'
+    candidate = text_value
+    suffix = 2
+    while normalize_import_header(candidate) in used_headers:
+        candidate = f'{text_value}_{suffix}'
+        suffix += 1
+    used_headers.add(normalize_import_header(candidate))
+    return candidate
 
 
 def excel_cell_to_text(cell, preserve_strike=True):
@@ -3476,6 +3772,55 @@ class LegacyExcelCell:
     def __init__(self, value, strike=False):
         self.value = value
         self.font = type('LegacyFont', (), {'strike': strike})()
+
+
+def load_delimited_text(raw_bytes):
+    """读取 CSV/TSV 文本表格，兼容扩展名误写成 .xls 的模板。
+
+    只接受能正常解码且至少包含逗号、制表符、分号或竖线分隔结构的文本，
+    避免把任意损坏的二进制文件误当成表格。文本表格没有 Excel 图片/合并信息。
+    """
+    if not raw_bytes or b'\x00' in raw_bytes[:4096]:
+        raise ValueError('文本表格为空或编码无法识别')
+
+    text_value = None
+    for encoding in ('utf-8-sig', 'gb18030', 'utf-16', 'utf-16-le', 'utf-16-be'):
+        try:
+            candidate = raw_bytes.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        if candidate.strip():
+            text_value = candidate
+            break
+    if text_value is None:
+        raise ValueError('文本表格编码无法识别，请另存为 UTF-8 CSV 或标准 Excel 文件')
+
+    sample = text_value[:8192]
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=',\t;|')
+        delimiter = dialect.delimiter
+    except csv.Error:
+        delimiter = '\t' if '\t' in sample else ','
+    if delimiter not in sample:
+        raise ValueError('文件不是可识别的 Excel、CSV 或 TSV 表格')
+
+    parsed_rows = list(csv.reader(io.StringIO(text_value), delimiter=delimiter))
+    if not parsed_rows:
+        raise ValueError('文本表格为空或缺少表头')
+    column_count = max((len(row) for row in parsed_rows), default=0)
+    if column_count < 2:
+        raise ValueError('文本表格缺少列分隔符，请检查文件格式')
+
+    rows = [
+        [LegacyExcelCell(row[index] if index < len(row) else '') for index in range(column_count)]
+        for row in parsed_rows
+    ]
+    last_data_row = max(
+        (index + 1 for index, row in enumerate(rows)
+         if any(excel_value_to_text(cell.value) for cell in row)),
+        default=1,
+    )
+    return None, rows, last_data_row, []
 
 
 def load_legacy_xls(raw_bytes):
@@ -3575,11 +3920,15 @@ def import_cases(project_id, version_id):
         raw_bytes = file.read()
         if raw_bytes.startswith(b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1'):
             legacy_book, legacy_rows, last_data_row, worksheet_merges = load_legacy_xls(raw_bytes)
-            header_row = legacy_rows[0] if legacy_rows else ()
+            header_row = [cell.value for cell in legacy_rows[0]] if legacy_rows else ()
+            rows = legacy_rows[:last_data_row]
+        elif not raw_bytes.startswith(b'PK'):
+            # 一些模板虽然扩展名写成 .xls，文件本体实际是 UTF-8 CSV/TSV。
+            # 先按文本表格读取，真正的二进制损坏文件仍会给出明确错误。
+            legacy_book, legacy_rows, last_data_row, worksheet_merges = load_delimited_text(raw_bytes)
+            header_row = [cell.value for cell in legacy_rows[0]] if legacy_rows else ()
             rows = legacy_rows[:last_data_row]
         else:
-            if not raw_bytes.startswith(b'PK'):
-                raise ValueError('上传文件不是有效的 Excel 文件，请选择 .xlsx 或 .xls 文件')
             excel_stream = io.BytesIO(raw_bytes)
             try:
                 last_data_row, worksheet_merges = inspect_excel_bounds(excel_stream)
@@ -3599,8 +3948,8 @@ def import_cases(project_id, version_id):
         if not header_row:
             return jsonify({'success': False, 'message': 'Excel 为空或缺少表头'}), 400
 
-        # 第一行是唯一的列定义。截掉第一行末尾的空单元格，避免 Excel
-        # 的格式残留被误识别为额外列；表头中间出现空列则直接提示用户。
+        # 第一行是列定义。截掉表头末尾的空单元格，避免 Excel 的格式残留
+        # 被误识别为额外列；数据行会在后面保留物理列位置，便于图片和合并范围映射。
         raw_headers = list(header_row)
         last_header_idx = max(
             (idx for idx, value in enumerate(raw_headers) if value is not None and str(value).strip()),
@@ -3608,26 +3957,49 @@ def import_cases(project_id, version_id):
         )
         if last_header_idx < 0:
             return jsonify({'success': False, 'message': 'Excel 第一行缺少表头'}), 400
-        headers = [excel_value_to_text(value) for value in raw_headers[:last_header_idx + 1]]
-        empty_headers = [str(idx + 1) for idx, header in enumerate(headers) if not header]
-        if empty_headers:
-            return jsonify({'success': False, 'message': f'第 {"、".join(empty_headers)} 列表头不能为空'}), 400
-        if len(set(headers)) != len(headers):
-            return jsonify({'success': False, 'message': '第一行存在重复表头，请先修改后再导入'}), 400
 
-        # .xlsx 已按表头列数读取；.xls 则在这里截掉格式残留列。
-        rows = [list(row[:len(headers)]) for row in rows]
+        # .xlsx/.xls/CSV 在这里统一截掉格式残留列。表头中间的
+        # 空列仍保留其物理位置，避免后续读取图片时发生“向前错一列”。
+        header_width = last_header_idx + 1
+        rows = [list(row[:header_width]) for row in rows]
         if wb is not None and last_data_row >= 2:
             rows.extend(ws.iter_rows(
                 min_row=2,
                 max_row=last_data_row,
-                max_col=len(headers),
-                values_only=False
+                max_col=header_width,
+                values_only=False,
             ))
 
+        headers = [excel_value_to_text(value) for value in raw_headers[:header_width]]
+        data_rows_for_header = rows[1:]
+        ignored_import_indexes = {
+            idx for idx, header in enumerate(headers)
+            if should_ignore_import_column(header, data_rows_for_header, idx)
+        }
+
+        # 空表头但有数据时自动生成自定义列名，不再因为外部模板多了一列而整张表失败。
+        # 纯空列和纯勾选列则忽略；例如本文件最左侧的“□”列就是选择辅助列。
+        for idx, header in enumerate(headers):
+            if idx in ignored_import_indexes:
+                continue
+            if not normalize_import_header(header):
+                headers[idx] = f'自定义列{idx + 1}'
+
+        # 外部模板经常出现“标题（必填）”“测试\n步骤”或同名列。系统字段按归一化
+        # 别名识别；重复列保留为自定义列并自动加后缀，确保数据不因表头重复丢失。
+        used_headers = set()
+        for idx, header in enumerate(headers):
+            if idx in ignored_import_indexes:
+                continue
+            unique_header = unique_import_header(header, used_headers, idx + 1)
+            headers[idx] = unique_header
+
         # 系统字段按表头自动映射，其余表头自动创建为自定义列。
-        mapped_headers = [(idx, header, IMPORT_SYSTEM_HEADER_ALIASES.get(header.lower()))
-                          for idx, header in enumerate(headers)]
+        mapped_headers = [
+            (idx, header, import_system_key(header))
+            for idx, header in enumerate(headers)
+            if idx not in ignored_import_indexes
+        ]
         system_indexes = {mapped for _, _, mapped in mapped_headers if mapped}
         custom_cols = [(idx, header) for idx, header, mapped in mapped_headers if not mapped]
 
@@ -3856,6 +4228,10 @@ def import_cases(project_id, version_id):
         return jsonify({'success': True, 'data': {'imported': created_count}})
     except Exception as e:
         db.session.rollback()
+        app.logger.exception(
+            'Excel 导入失败：project_id=%s version_id=%s filename=%s',
+            project_id, version_id, getattr(file, 'filename', ''),
+        )
         return jsonify({'success': False, 'message': f'导入失败: {str(e)}'}), 500
     finally:
         if wb is not None:

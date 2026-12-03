@@ -136,6 +136,8 @@ class Version(db.Model):
     project_id = db.Column(db.Integer, db.ForeignKey('projects.id'), nullable=False)
     version_name = db.Column(db.String(100), nullable=False, default='默认版本')
     sort_order = db.Column(db.Integer, default=0)
+    # 是否固定当前版本用例表的列标题；列设置必须按版本独立保存。
+    sticky_header = db.Column(db.Boolean, nullable=False, default=False)
     created_at = db.Column(db.DateTime, default=datetime.now)
 
     cases = db.relationship('TestCase', backref='version', lazy=True, cascade='all, delete-orphan')
@@ -155,6 +157,7 @@ class Version(db.Model):
             'project_id': self.project_id,
             'version_name': self.version_name,
             'sort_order': self.sort_order,
+            'sticky_header': bool(self.sticky_header),
             'has_requirement_content': has_requirement_content,
             'created_at': self.created_at.strftime('%Y-%m-%d %H:%M:%S') if self.created_at else None,
         }
@@ -172,6 +175,11 @@ class SummarySection(db.Model):
     created_at = db.Column(db.DateTime, default=datetime.now)
     updated_at = db.Column(db.DateTime, default=datetime.now, onupdate=datetime.now)
 
+    images = db.relationship(
+        'SummarySectionImage', backref='summary_section', lazy=True,
+        cascade='all, delete-orphan'
+    )
+
     def to_dict(self):
         return {
             'id': self.id,
@@ -180,8 +188,30 @@ class SummarySection(db.Model):
             'title': self.title or '自定义总结',
             'content': self.content or '',
             'sort_order': self.sort_order,
+            'images': [image.to_dict() for image in self.images],
             'created_at': self.created_at.strftime('%Y-%m-%d %H:%M:%S') if self.created_at else None,
             'updated_at': self.updated_at.strftime('%Y-%m-%d %H:%M:%S') if self.updated_at else None,
+        }
+
+
+class SummarySectionImage(db.Model):
+    """自定义总结中的图片，图片本体保存在 MySQL。"""
+    __tablename__ = 'summary_section_images'
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    summary_section_id = db.Column(db.Integer, db.ForeignKey('summary_sections.id'), nullable=False)
+    filename = db.Column(db.String(255), nullable=False, default='总结图片')
+    image_data = db.Column(LONGBLOB, nullable=False)
+    mime_type = db.Column(db.String(100), nullable=False, default='application/octet-stream')
+    created_at = db.Column(db.DateTime, default=datetime.now)
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'summary_section_id': self.summary_section_id,
+            'filename': self.filename,
+            'mime_type': self.mime_type or 'application/octet-stream',
+            'content_url': f'/api/summary-images/{self.id}/content',
+            'created_at': self.created_at.strftime('%Y-%m-%d %H:%M:%S') if self.created_at else None,
         }
 
 

@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>用例管理平台</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=20260930-03">
+  <link rel="stylesheet" href="/static/css/style.css?v=20261127-01">
 </head>
 <body>
   <!-- 登录页 -->
@@ -196,6 +196,11 @@
     <div class="modal">
       <div class="modal-header">
         <h3>列设置</h3>
+        <label class="switch-wrap column-sticky-setting" title="仅作用于当前版本">
+          <input type="checkbox" id="sticky-header-toggle">
+          <span class="switch-slider"></span>
+          <span>固定列标题</span>
+        </label>
         <button class="close-btn" onclick="closeModal('#column-modal')">&times;</button>
       </div>
       <div class="modal-body" id="column-form-body"></div>
@@ -223,10 +228,10 @@
           <label><input type="radio" name="import-position" value="top"> 导入到顶部</label>
         </div>
         <div class="import-dropzone" id="import-dropzone">
-          <p>拖拽 Excel 文件到此处，或点击上传</p>
-          <p style="font-size:12px;color:#909399">第一行作为表头自动识别列数；模块、标题、操作步骤、备注等标准字段会自动映射，其余列自动创建为自定义字段。导入内容会按上方选择插入顶部或底部，用例编号按当前列表顺序自动整理。</p>
+          <p>拖拽 Excel、CSV 或 TSV 文件到此处，或点击上传</p>
+          <p style="font-size:12px;color:#909399">第一行作为表头自动识别列数；支持 .xlsx、.xls、.csv、.tsv 及扩展名误写的文本表格。模块、标题、步骤、备注等常见表头会自动映射，其余列自动创建为自定义字段；纯勾选列会自动忽略。导入内容会按上方选择插入顶部或底部，用例编号按当前列表顺序自动整理。</p>
         </div>
-        <input type="file" id="import-file" accept=".xlsx,.xls" style="display:none">
+        <input type="file" id="import-file" accept=".xlsx,.xls,.csv,.tsv,.txt" style="display:none">
         <div class="progress-bar"><div class="progress-fill" id="import-progress"></div></div>
         <div id="import-result" style="margin-top:10px;font-size:13px"></div>
       </div>
@@ -246,6 +251,24 @@
       <div class="modal-body" id="summary-body"></div>
       <div class="modal-footer">
         <button class="secondary" onclick="closeModal('#summary-modal')">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 重置测试结果弹窗：不勾选状态时默认处理当前版本全部用例。 -->
+  <div class="modal-overlay" id="reset-status-modal">
+    <div class="modal reset-status-modal">
+      <div class="modal-header">
+        <h3>重置测试结果</h3>
+        <button class="close-btn" onclick="closeModal('#reset-status-modal')">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="reset-status-hint">请选择要重置的执行结果；不勾选任何状态时，将重置当前版本的全部用例。</p>
+        <div id="reset-status-options" class="reset-status-options"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="secondary" onclick="closeModal('#reset-status-modal')">取消</button>
+        <button id="confirm-reset-status-selection-btn">继续</button>
       </div>
     </div>
   </div>
@@ -313,6 +336,6 @@
     });
     document.getElementById('lightbox-img').addEventListener('pointerup', () => {lightboxDrag=null;});
   </script>
-  <script src="/static/js/app.js?v=20260929-08"></script>
+  <script src="/static/js/app.js?v=20261127-01"></script>
 </body>
 </html>
