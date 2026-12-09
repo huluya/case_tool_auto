@@ -1,5 +1,5 @@
 const INITIAL_FORMAT={color:'#303133',fontSize:14,bold:false,italic:false,underline:false,strike:false,textAlign:'left'};
-let state={projects:[],currentProject:null,currentVersion:null,versions:{},expandedProjects:new Set(),columns:[],pendingColumnWidths:{},pendingColumnWidthSaves:{},cases:[],merges:[],page:1,pageSize:100,pageSizeAuto:true,total:0,keyword:'',statusFilters:[],summaryFieldKey:'remark',summaryShowImages:false,columnTotals:{},columnUnits:{},editingCase:null,editingCell:null,inlineEditing:null,editMode:false,editModeTransition:0,editModePending:false,mergeMode:false,mergeAnchor:null,selectedMerge:null,sidebarCollapsed:false,quickAddRow:false,actionsCollapsed:true,currentUser:null,quickInsertTarget:null,quickInsertCount:1,caseClipboard:null,casePasteTargetId:null,caseClipboardBusy:false,pendingImages:[],pendingEmbeddedImages:[],caseImages:[],caseModalUploadedImageIds:[],caseModalSaving:false,formatRowCaseId:null,formatPainterStyle:null,formatPainterSource:null,formatToolbarInteraction:false,defaultFormats:{},defaultFormat:{...INITIAL_FORMAT},quickFormatColor:'#f56c6c',casesLoadSerial:0,statsLoadSerial:0,summaryLoadSerial:0,columnsLoadSerial:0,requirements:[],requirementScope:null,editingRequirement:null,requirementCreating:false,requirementPendingFiles:[],backupPage:false,backups:[],selectedBackup:null};
+let state={projects:[],currentProject:null,currentVersion:null,versions:{},expandedProjects:new Set(),columns:[],pendingColumnWidths:{},pendingColumnWidthSaves:{},cases:[],merges:[],page:1,pageSize:100,pageSizeAuto:true,total:0,keyword:'',statusFilters:[],summaryFieldKey:'remark',summaryShowImages:false,columnTotals:{},columnUnits:{},editingCase:null,editingCell:null,inlineEditing:null,editMode:false,editModeTransition:0,editModePending:false,mergeMode:false,mergeAnchor:null,selectedMerge:null,sidebarCollapsed:false,quickAddRow:false,actionsCollapsed:true,currentUser:null,quickInsertTarget:null,quickInsertCount:1,caseClipboard:null,casePasteTargetId:null,caseClipboardBusy:false,caseSelectionDrag:null,caseSelectionSuppressClick:false,pendingImages:[],pendingEmbeddedImages:[],caseImages:[],caseModalUploadedImageIds:[],caseModalSaving:false,formatRowCaseId:null,formatPainterStyle:null,formatPainterSource:null,formatToolbarInteraction:false,defaultFormats:{},defaultFormat:{...INITIAL_FORMAT},quickFormatColor:'#f56c6c',casesLoadSerial:0,statsLoadSerial:0,summaryLoadSerial:0,columnsLoadSerial:0,requirements:[],requirementScope:null,editingRequirement:null,requirementCreating:false,requirementPendingFiles:[],backupPage:false,backupReturnToSettings:false,backups:[],selectedBackup:null,settingsPage:false,settingsSection:'users',adminUsers:[],adminRoles:[],adminPermissionDefs:[],adminEditUserId:null,adminEditRoleId:null};
 let draggedVersion=null;
 let draggedProject=null;
 let versionJustDragged=false;
@@ -13,6 +13,8 @@ const PRIORITY_LEVEL_BY_CODE={P0:'重要',P1:'高',P2:'中',P3:'低'};
 const STATUS_ALIASES={'pass':'通过','passed':'通过','success':'通过','成功':'通过','fail':'失败','failed':'失败','failure':'失败','not run':'未执行','notrun':'未执行','pending':'未执行','blocked':'阻塞','block':'阻塞','skip':'跳过','skipped':'跳过'};
 const VIEW_ANCHOR_STORAGE_KEY='case-manager-view-anchor-v1';
 let viewAnchorSaveTimer=null;
+let viewAnchorIdleHandle=null;
+let pendingViewAnchorCaseId=null;
 function $(s){return document.querySelector(s);}
 function $$(s){return document.querySelectorAll(s);}
 function escapeHtml(value){return (value??'').toString().replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
@@ -54,18 +56,56 @@ function readSavedViewAnchor(){
   }
 }
 
+// 分享链接只保存项目/版本 ID，不把用例数据放进 URL。项目和版本名称可以修改，
+// ID 在数据库中保持唯一，因此历史分享链接不会因为改名而指向错误内容。
+function readShareTarget(){
+  try{
+    const params=new URL(window.location.href).searchParams;
+    const projectId=Number(params.get('project_id'));
+    const versionId=Number(params.get('version_id'));
+    if(!Number.isInteger(projectId)||projectId<=0||!Number.isInteger(versionId)||versionId<=0)return null;
+    return {projectId,versionId};
+  }catch(err){
+    console.warn('读取项目版本分享链接失败',err);
+    return null;
+  }
+}
+
+function syncShareUrl(project=state.currentProject,version=state.currentVersion){
+  try{
+    const url=new URL(window.location.href);
+    if(project?.id)url.searchParams.set('project_id',String(project.id));
+    else url.searchParams.delete('project_id');
+    if(version?.id)url.searchParams.set('version_id',String(version.id));
+    else url.searchParams.delete('version_id');
+    // 使用 replaceState，切换版本不会污染浏览器历史，但复制出来的地址可直接打开。
+    window.history.replaceState(
+      {projectId:project?.id||null,versionId:version?.id||null},
+      document.title,
+      `${url.pathname}${url.search}${url.hash}`,
+    );
+  }catch(err){
+    console.warn('更新项目版本分享链接失败',err);
+  }
+}
+
 function getVisibleAnchorCaseId(wrapper,preferredCaseId=null){
   if(preferredCaseId!==null&&preferredCaseId!==undefined){
     const preferred=wrapper.querySelector(`tbody tr[data-case-id="${Number(preferredCaseId)}"]`);
     if(preferred)return Number(preferred.dataset.caseId);
   }
+  // 滚动停止后只检查视口顶部的一个点，不再遍历当前页所有行并逐行读取布局。
+  // 300 条用例、图片和合并单元格较多时，逐行 getBoundingClientRect 会触发布局计算。
   const rect=wrapper.getBoundingClientRect();
-  const targetTop=rect.top+8;
-  const row=Array.from(wrapper.querySelectorAll('tbody tr[data-case-id]')).find(item=>{
-    const rowRect=item.getBoundingClientRect();
-    return rowRect.bottom>targetTop;
-  });
-  return row?Number(row.dataset.caseId):null;
+  const header=wrapper.querySelector('thead');
+  const headerHeight=header?.getBoundingClientRect().height||0;
+  const y=Math.min(rect.bottom-1,Math.max(rect.top+8,rect.top+headerHeight+1));
+  const x=Math.min(rect.right-2,Math.max(rect.left+2,rect.left+16));
+  for(let offset=0;offset<32&&y+offset<rect.bottom;offset+=4){
+    const row=document.elementFromPoint(x,y+offset)?.closest?.('tbody tr[data-case-id]');
+    if(row&&wrapper.contains(row))return Number(row.dataset.caseId);
+  }
+  return null;
 }
 
 function saveViewAnchor(preferredCaseId=null){
@@ -92,8 +132,26 @@ function saveViewAnchor(preferredCaseId=null){
 }
 
 function scheduleSaveViewAnchor(preferredCaseId=null){
+  if(preferredCaseId!==null&&preferredCaseId!==undefined){
+    pendingViewAnchorCaseId=Number(preferredCaseId);
+  }else pendingViewAnchorCaseId=null;
   clearTimeout(viewAnchorSaveTimer);
-  viewAnchorSaveTimer=setTimeout(()=>saveViewAnchor(preferredCaseId),180);
+  if(viewAnchorIdleHandle!==null&&window.cancelIdleCallback){
+    window.cancelIdleCallback(viewAnchorIdleHandle);
+    viewAnchorIdleHandle=null;
+  }
+  // 滚动期间只重置计时器；布局读取和 localStorage 写入延迟到停止滚动后的空闲时间。
+  viewAnchorSaveTimer=setTimeout(()=>{
+    viewAnchorSaveTimer=null;
+    const caseId=pendingViewAnchorCaseId;
+    pendingViewAnchorCaseId=null;
+    const save=()=>{viewAnchorIdleHandle=null;saveViewAnchor(caseId);};
+    if(window.requestIdleCallback){
+      viewAnchorIdleHandle=window.requestIdleCallback(save,{timeout:900});
+    }else{
+      requestAnimationFrame(()=>setTimeout(save,0));
+    }
+  },320);
 }
 
 function restoreViewAnchor(saved){
@@ -178,9 +236,17 @@ function bindProjectNameTooltip(target){
   target.addEventListener('mouseenter',()=>showProjectNameTooltip(target));
   target.addEventListener('mouseleave',hideProjectNameTooltip);
 }
+function authFetchOptions(opts={}){
+  const headers=new Headers(opts.headers||{});
+  if(!headers.has('Content-Type')&&!(opts.body instanceof FormData))headers.set('Content-Type','application/json');
+  const token=localStorage.getItem('case-manager-auth-token');
+  if(token&&!headers.has('Authorization'))headers.set('Authorization',`Bearer ${token}`);
+  return {...opts,headers};
+}
 async function api(url,opts={}){
-  const res=await fetch(url,{headers:{'Content-Type':'application/json'},...opts});
+  const res=await fetch(url,authFetchOptions(opts));
   const data=await res.json().catch(()=>({}));
+  if(res.status===401){localStorage.removeItem('case-manager-auth-token');}
   if(!res.ok) throw new Error(data.message||`请求失败 ${res.status}`);
   return data;
 }
@@ -216,9 +282,16 @@ async function doLogin(){
   try{
     const res=await api('/login',{method:'POST',body:JSON.stringify({username:$('#login-username').value,password:$('#login-password').value})});
     if(res.success){
+      if(res.token)localStorage.setItem('case-manager-auth-token',res.token);
       state.currentUser=res.data;
       $('#login-page').style.display='none';
       $('#app').style.display='flex';
+      // 退出登录时会隐藏主工作区，重新登录必须恢复到首页工作区，
+      // 否则项目数据已加载但仍被隐藏，表现为“刷新后才显示”。
+      state.settingsPage=false;state.backupPage=false;state.backupReturnToSettings=false;
+      $('#settings-page').style.display='none';
+      $('#backup-page').style.display='none';
+      $('#main-workspace').style.display='flex';
       applyRoleUI();
       await initApp();
     }
@@ -226,49 +299,254 @@ async function doLogin(){
 }
 
 function applyRoleUI(){
-  const isAdmin=state.currentUser?.can_manage===true;
+  const isAdmin=state.currentUser?.is_super_admin===true&&state.currentUser?.username==='admin';
   const isReadonly=state.currentUser?.can_write!==true;
-  const isScopedAdmin=isAdmin&&state.currentUser?.data_scope&&state.currentUser.data_scope!=='shared';
   const roleHint=$('#current-user-role');
   if(roleHint){
     const user=state.currentUser||{};
     const roleName=user.role_name||'未识别角色';
-    const permission=isScopedAdmin?'可管理独立展示数据':isAdmin?'可管理项目、版本、用例和数据恢复':isReadonly?'仅可查看和导出':'可编辑用例和执行结果';
-    roleHint.textContent=`当前账号：${user.username||''}｜${roleName}｜${permission}`;
+    const roleTooltip=isAdmin?`超级管理员（${roleName}）`:roleName;
+    roleHint.textContent=`当前账号：${user.username||''}`;
+    roleHint.title=`角色：${roleTooltip}`;
+    roleHint.setAttribute('aria-label',`当前账号：${user.username||''}，角色：${roleTooltip}`);
     roleHint.className=`account-role-hint ${isAdmin?'role-admin':isReadonly?'role-readonly':'role-test'}`;
   }
-  $$('.admin-only').forEach(el=>el.style.display=isAdmin&&!isScopedAdmin?'inline-flex':'none');
+  $$('.admin-only').forEach(el=>el.style.display=isAdmin?'inline-flex':'none');
   ['btn-add-project','btn-add-version','btn-quick-add','btn-batch-delete',
    'btn-merge-cells','btn-import','btn-columns','edit-mode-toggle']
     .forEach(id=>{const el=$(`#${id}`);if(el)el.disabled=isReadonly;});
+  const permissionButtons={
+    'btn-add-project':'create_project','btn-add-version':'create_version',
+    'btn-quick-add':'edit_cases','btn-batch-delete':'delete_cases',
+    'btn-merge-cells':'manage_merges','btn-import':'import_cases',
+    'btn-columns':'manage_columns','btn-export-excel':'export_data',
+    'edit-mode-toggle':'edit_cases',
+  };
+  Object.entries(permissionButtons).forEach(([id,permission])=>{
+    const element=$(`#${id}`);if(element)element.disabled=!hasPermission(permission);
+  });
   if(isReadonly){
     state.editMode=false;
     const toggle=$('#edit-mode-toggle');if(toggle)toggle.checked=false;
   }
   updateEditModeUI();
 }
+
+function hasPermission(permission){
+  return state.currentUser?.is_super_admin===true
+    || (Array.isArray(state.currentUser?.permissions)&&state.currentUser.permissions.includes(permission));
+}
+
+function updateSidebarToggle(){
+  const button=$('#btn-toggle-sidebar');
+  const icon=$('#sidebar-toggle-icon');
+  const label=$('#sidebar-toggle-label');
+  if(!button||!icon||!label)return;
+  const collapsed=Boolean(state.sidebarCollapsed);
+  icon.textContent=collapsed?'▶':'◀';
+  label.textContent=collapsed?'展开侧栏':'收起侧栏';
+  button.title=collapsed?'展开侧栏':'收起侧栏';
+  button.setAttribute('aria-expanded',String(!collapsed));
+  button.classList.toggle('collapsed',collapsed);
+}
+
+function toggleSidebar(){
+  state.sidebarCollapsed=!state.sidebarCollapsed;
+  $('#sidebar')?.classList.toggle('collapsed',state.sidebarCollapsed);
+  updateSidebarToggle();
+}
+
+function showSettingsPage(section='users'){
+  if(!(state.currentUser?.is_super_admin===true&&state.currentUser?.username==='admin')){showToast('只有 admin 超级管理员可以访问设置','error');return;}
+  state.settingsPage=true;
+  $('#main-workspace').style.display='none';
+  $('#backup-page').style.display='none';
+  $('#settings-page').style.display='flex';
+  switchSettingsSection(section);
+}
+
+function hideSettingsPage(){
+  state.settingsPage=false;
+  $('#settings-page').style.display='none';
+  $('#backup-page').style.display='none';
+  $('#main-workspace').style.display='flex';
+}
+
+async function switchSettingsSection(section='users', openBackupPage=false){
+  if(!state.settingsPage)return;
+  state.settingsSection=section;
+  $$('.settings-nav-item').forEach(item=>item.classList.toggle('active',item.dataset.settingsSection===section));
+  ['users','roles','backup'].forEach(name=>{
+    const panel=$(`#settings-${name}-panel`);
+    if(panel)panel.style.display=name===section?'block':'none';
+  });
+  if(section==='users')await Promise.all([loadAdminUsers(),loadAdminRoles()]);
+  if(section==='roles')await loadAdminRoles();
+  if(section==='backup'&&openBackupPage)showBackupPage();
+}
+
+async function loadAdminUsers(){
+  try{const res=await api('/api/admin/users');state.adminUsers=res.data||[];renderAdminUsers();}
+  catch(err){showToast(err.message,'error');}
+}
+
+async function loadAdminRoles(){
+  try{
+    const [roles,defs]=await Promise.all([api('/api/admin/roles'),api('/api/admin/permission-definitions')]);
+    state.adminRoles=roles.data||[];state.adminPermissionDefs=defs.data||[];renderAdminRoles();
+  }catch(err){showToast(err.message,'error');}
+}
+
+function renderAdminUsers(){
+  const body=$('#admin-users-table');
+  if(!body)return;
+  if(!state.adminUsers.length){body.innerHTML='<tr><td colspan="6" class="settings-empty">暂无可管理账号</td></tr>';return;}
+  body.innerHTML=state.adminUsers.map(user=>`<tr>
+    <td>${escapeHtml(user.username)}</td><td>${escapeHtml(user.role_name||'未分配')}</td>
+    <td>${escapeHtml(user.data_scope||'shared')}</td><td><span class="settings-status ${user.is_active?'active':'inactive'}">${user.is_active?'启用':'停用'}</span></td>
+    <td>${escapeHtml(user.created_at||'-')}</td><td class="settings-actions"><button class="secondary" data-admin-user-edit="${user.id}">编辑</button><button class="danger" data-admin-user-delete="${user.id}">删除</button></td>
+  </tr>`).join('');
+  body.querySelectorAll('[data-admin-user-edit]').forEach(btn=>btn.onclick=()=>openAdminUserModal(Number(btn.dataset.adminUserEdit)));
+  body.querySelectorAll('[data-admin-user-delete]').forEach(btn=>btn.onclick=()=>deleteAdminUser(Number(btn.dataset.adminUserDelete)));
+}
+
+function renderAdminRoles(){
+  const body=$('#admin-roles-table');
+  if(!body)return;
+  if(!state.adminRoles.length){body.innerHTML='<tr><td colspan="6" class="settings-empty">暂无角色</td></tr>';return;}
+  body.innerHTML=state.adminRoles.map(role=>`<tr>
+    <td>${escapeHtml(role.name)}</td><td>${escapeHtml(role.description||'-')}</td><td>${(role.permissions||[]).length}</td><td>${role.user_count||0}</td>
+    <td><span class="settings-status ${role.is_active?'active':'inactive'}">${role.is_active?'启用':'停用'}</span></td>
+    <td class="settings-actions"><button class="secondary" data-admin-role-edit="${role.id}">编辑</button><button class="danger" data-admin-role-delete="${role.id}">删除</button></td>
+  </tr>`).join('');
+  body.querySelectorAll('[data-admin-role-edit]').forEach(btn=>btn.onclick=()=>openAdminRoleModal(Number(btn.dataset.adminRoleEdit)));
+  body.querySelectorAll('[data-admin-role-delete]').forEach(btn=>btn.onclick=()=>deleteAdminRole(Number(btn.dataset.adminRoleDelete)));
+}
+
+function openAdminUserModal(userId=null){
+  if(!state.adminRoles.length){showToast('请先加载角色列表','error');return;}
+  state.adminEditUserId=userId;
+  const user=state.adminUsers.find(item=>Number(item.id)===Number(userId));
+  $('#admin-user-modal-title').textContent=user?'编辑账号':'新增账号';
+  $('#admin-user-name').value=user?.username||'';
+  $('#admin-user-password').value='';
+  $('#admin-user-scope').value=user?.data_scope||'shared';
+  $('#admin-user-active').checked=user?Boolean(user.is_active):true;
+  $('#admin-user-role').innerHTML=state.adminRoles.filter(role=>role.is_active||role.id===user?.role_id).map(role=>`<option value="${role.id}" ${Number(role.id)===Number(user?.role_id)?'selected':''}>${escapeHtml(role.name)}</option>`).join('');
+  openModal('#admin-user-modal');
+}
+
+async function saveAdminUser(){
+  const username=$('#admin-user-name').value.trim();
+  const password=$('#admin-user-password').value;
+  if(!username||(!state.adminEditUserId&&!password)){showToast('新增账号必须填写账号和密码','error');return;}
+  const payload={username,password,role_id:Number($('#admin-user-role').value),data_scope:$('#admin-user-scope').value.trim()||'shared',is_active:$('#admin-user-active').checked};
+  if(state.adminEditUserId&&!password)delete payload.password;
+  try{
+    await api(state.adminEditUserId?`/api/admin/users/${state.adminEditUserId}`:'/api/admin/users',{method:state.adminEditUserId?'PUT':'POST',body:JSON.stringify(payload)});
+    closeModal('#admin-user-modal');await loadAdminUsers();showToast('账号已保存');
+  }catch(err){showToast(err.message,'error');}
+}
+
+async function deleteAdminUser(userId){
+  const user=state.adminUsers.find(item=>Number(item.id)===Number(userId));
+  if(!user||!confirm(`确定删除账号“${user.username}”吗？`))return;
+  try{await api(`/api/admin/users/${userId}`,{method:'DELETE'});await loadAdminUsers();showToast('账号已删除');}
+  catch(err){showToast(err.message,'error');}
+}
+
+function openAdminRoleModal(roleId=null){
+  state.adminEditRoleId=roleId;
+  const role=state.adminRoles.find(item=>Number(item.id)===Number(roleId));
+  $('#admin-role-modal-title').textContent=role?'编辑角色':'新增角色';
+  $('#admin-role-name').value=role?.name||'';
+  $('#admin-role-description').value=role?.description||'';
+  $('#admin-role-active').checked=role?Boolean(role.is_active):true;
+  const selected=new Set(role?.permissions||[]);
+  $('#admin-role-permissions').innerHTML=state.adminPermissionDefs.map(def=>`<label><input type="checkbox" data-admin-permission="${escapeHtml(def.key)}" ${selected.has(def.key)?'checked':''}> ${escapeHtml(def.label)}</label>`).join('');
+  openModal('#admin-role-modal');
+}
+
+async function saveAdminRole(){
+  const name=$('#admin-role-name').value.trim();
+  if(!name){showToast('角色名称不能为空','error');return;}
+  const permissions=Array.from(document.querySelectorAll('[data-admin-permission]:checked')).map(item=>item.dataset.adminPermission);
+  const payload={name,description:$('#admin-role-description').value.trim(),permissions,is_active:$('#admin-role-active').checked};
+  try{
+    await api(state.adminEditRoleId?`/api/admin/roles/${state.adminEditRoleId}`:'/api/admin/roles',{method:state.adminEditRoleId?'PUT':'POST',body:JSON.stringify(payload)});
+    closeModal('#admin-role-modal');await loadAdminRoles();await loadAdminUsers();showToast('角色已保存');
+  }catch(err){showToast(err.message,'error');}
+}
+
+async function deleteAdminRole(roleId){
+  const role=state.adminRoles.find(item=>Number(item.id)===Number(roleId));
+  if(!role||!confirm(`确定删除角色“${role.name}”吗？`))return;
+  try{await api(`/api/admin/roles/${roleId}`,{method:'DELETE'});await loadAdminRoles();showToast('角色已删除');}
+  catch(err){showToast(err.message,'error');}
+}
+
+async function restoreLoginState(){
+  try{
+    const res=await api('/api/auth/me');
+    if(!res?.data)return;
+    state.currentUser=res.data;
+    $('#login-page').style.display='none';
+    $('#app').style.display='flex';
+    $('#main-workspace').style.display='flex';
+    applyRoleUI();
+    await initApp();
+  }catch(err){
+    // 未登录时保持登录页；401 已由 api() 清理过期 token。
+    $('#login-page').style.display='flex';$('#app').style.display='none';
+  }
+}
+
+async function doLogout(){
+  try{await api('/api/auth/logout',{method:'POST'});}catch(err){console.warn('退出登录接口调用失败，仍清理本地登录态',err);}
+  // token 和浏览器侧的项目/版本锚点都要清除，避免下一位账号复用上一个账号的状态。
+  localStorage.removeItem('case-manager-auth-token');
+  if(state.currentUser)localStorage.removeItem(viewAnchorStorageKey());
+  state.currentUser=null;state.currentProject=null;state.currentVersion=null;state.projects=[];state.versions={};
+  state.settingsPage=false;state.backupPage=false;state.backupReturnToSettings=false;
+  $('#settings-page').style.display='none';$('#backup-page').style.display='none';$('#main-workspace').style.display='none';
+  $('#app').style.display='none';$('#login-page').style.display='flex';
+  $('#login-password').value='';$('#login-username').focus();
+  showToast('已退出登录');
+}
 $('#login-form').addEventListener('submit',e=>{e.preventDefault();doLogin();});
 
 async function initApp(){
   await loadProjects();
   if(state.projects.length){
+    const shareTarget=readShareTarget();
     const savedView=readSavedViewAnchor();
-    // 登录后优先恢复浏览器未清除的项目、版本和用例锚点；
-    // 锚点不存在或目标已被删除时，回退到第一个有版本的项目。
+    // 分享链接优先于浏览器锚点：收到链接的用户登录后必须进入链接指定的版本，
+    // 不能被本机上一次打开的项目覆盖。
     let selectedProject=null;
     for(const project of state.projects){
       await loadVersionsForProject(project.id);
       if(!selectedProject&&(state.versions[project.id]||[]).length)selectedProject=project;
     }
+    const sharedProject=state.projects.find(project=>Number(project.id)===Number(shareTarget?.projectId));
     const savedProject=state.projects.find(project=>Number(project.id)===Number(savedView?.projectId));
-    const p=savedProject||selectedProject||state.projects[0];
+    const p=sharedProject||savedProject||selectedProject||state.projects[0];
     state.expandedProjects.add(p.id);state.currentProject=p;renderProjects();
     $('#current-project-name').textContent=p.name;
     const versions=state.versions[p.id]||[];
+    const sharedVersion=versions.find(version=>Number(version.id)===Number(shareTarget?.versionId));
     const savedVersion=versions.find(version=>Number(version.id)===Number(savedView?.versionId));
-    const firstVersion=savedVersion||versions[0];
-    if(firstVersion)await selectVersion(firstVersion.id,p.id,savedVersion?savedView:null);
-  }else{renderProjects();}
+    const firstVersion=sharedVersion||savedVersion||versions[0];
+    if(shareTarget&&!sharedProject){
+      showToast('分享链接中的项目不存在，或当前账号无权访问','error');
+    }else if(shareTarget&&!sharedVersion){
+      showToast('分享链接中的版本不存在，或当前账号无权访问','error');
+    }
+    if(firstVersion)await selectVersion(firstVersion.id,p.id,sharedVersion?null:(savedVersion?savedView:null));
+    else syncShareUrl(p,null);
+  }else{
+    renderProjects();
+    syncShareUrl(null,null);
+  }
 }
 
 async function loadProjects(){
@@ -302,8 +580,10 @@ function renderProjects(){
   if(!state.projects.length){list.innerHTML='<div class="empty-state" style="padding:20px">暂无项目</div>';return;}
   state.projects.forEach(p=>{
     const expanded=state.expandedProjects.has(p.id);
-    const canManage=state.editMode&&state.currentUser?.can_manage===true;
-    const canReorder=state.editMode&&state.currentUser?.can_write===true;
+    const canEditProject=state.editMode&&hasPermission('edit_project');
+    const canDeleteProject=state.editMode&&hasPermission('delete_project');
+    const canManage=canEditProject||canDeleteProject;
+    const canReorder=state.editMode&&hasPermission('reorder_projects_versions');
     const node=document.createElement('div');node.className='project-node';
     node.dataset.projectId=p.id;
     if(canReorder)node.classList.add('project-sortable');
@@ -311,8 +591,8 @@ function renderProjects(){
       ${canReorder?'<span class="project-drag-handle" title="拖动项目排序">⋮⋮</span>':''}<span class="project-arrow ${expanded?'expanded':''}">▶</span>
       <span class="project-name" title="${escapeHtml(p.name)}" data-full-name="${escapeHtml(p.name)}">${escapeHtml(p.name)}</span>
       ${canManage?`<div class="project-actions">
-        <button class="secondary" onclick="event.stopPropagation();editProject(${p.id})">编辑</button>
-        <button class="danger" onclick="event.stopPropagation();deleteProject(${p.id})">删除</button>
+        ${canEditProject?`<button class="secondary" onclick="event.stopPropagation();editProject(${p.id})">编辑</button>`:''}
+        ${canDeleteProject?`<button class="danger" onclick="event.stopPropagation();deleteProject(${p.id})">删除</button>`:''}
       </div>`:''}
     </div><div class="version-list ${expanded?'expanded':''}"></div>`;
     list.appendChild(node);
@@ -348,7 +628,7 @@ function renderProjects(){
           vi.dataset.versionId=v.id;
           if(state.editMode){vi.draggable=true;vi.classList.add('version-sortable');}
           vi.innerHTML=`${state.editMode?'<span class="version-drag-handle" title="拖动排序">⋮⋮</span>':''}<span class="version-name" title="${escapeHtml(v.version_name)}" data-full-name="${escapeHtml(v.version_name)}">${escapeHtml(v.version_name)}</span>
-            ${canManage?`<div class="version-actions"><button class="secondary" onclick="event.stopPropagation();editVersion(${p.id},${v.id})">编辑</button><button class="danger" onclick="event.stopPropagation();deleteVersion(${p.id},${v.id})">删除</button></div>`:''}`;
+            ${(state.editMode&& (hasPermission('edit_version')||hasPermission('delete_version')))?`<div class="version-actions">${hasPermission('edit_version')?`<button class="secondary" onclick="event.stopPropagation();editVersion(${p.id},${v.id})">编辑</button>`:''}${hasPermission('delete_version')?`<button class="danger" onclick="event.stopPropagation();deleteVersion(${p.id},${v.id})">删除</button>`:''}</div>`:''}`;
           vi.onclick=e=>{
             if(versionJustDragged){versionJustDragged=false;return;}
             if(e.target.closest('.version-actions'))return;
@@ -358,7 +638,7 @@ function renderProjects(){
             selectVersion(v.id,p.id);
           };
           vi.addEventListener('contextmenu',e=>{
-            if(!state.editMode||state.currentUser?.can_write!==true)return;
+            if(!state.editMode||(!hasPermission('copy_version')&&!hasPermission('manage_requirements')))return;
             e.preventDefault();e.stopPropagation();showVersionContextMenu(e,p.id,v.id);
           });
           if(state.editMode){
@@ -441,6 +721,7 @@ async function toggleProject(id){
   }
   if(state.expandedProjects.has(id)){state.expandedProjects.delete(id);}else{state.expandedProjects.add(id);await loadVersionsForProject(id);}
   renderProjects();$('#current-project-name').textContent=state.currentProject?.name||'未选择项目';
+  syncShareUrl(state.currentProject,state.currentVersion);
 }
 
 async function loadVersionsForProject(projectId){
@@ -470,6 +751,7 @@ async function selectVersion(id,projectId=null,restoreState=null){
   // 版本 ID 在全库唯一，但请求必须同时使用它所属的项目 ID，防止
   // 切换项目过程中残留旧项目状态，生成 /projects/A/versions/B 的错误地址。
   state.currentVersion=versions.find(v=>Number(v.id)===Number(id)&&Number(v.project_id)===Number(targetProjectId));
+  syncShareUrl(project,state.currentVersion);
   const summaryButton=$('#btn-summary');
   if(summaryButton){
     summaryButton.disabled=!state.currentVersion;
@@ -512,8 +794,9 @@ async function selectVersion(id,projectId=null,restoreState=null){
 function showVersionContextMenu(event,projectId,versionId){
   removeContextMenu();removeVersionContextMenu();
   const menu=document.createElement('div');menu.id='version-context-menu';menu.className='context-menu';
-  const canManage=state.currentUser?.can_manage===true;
-  menu.innerHTML=`<div data-action="create-requirement">创建需求记录</div>${canManage?'<div data-action="copy-version">创建版本副本</div><div data-action="copy-version-project">复制版本到其他项目</div>':''}`;
+  const canCreateRequirement=hasPermission('manage_requirements');
+  const canCopyVersion=hasPermission('copy_version');
+  menu.innerHTML=`${canCreateRequirement?'<div data-action="create-requirement">创建需求记录</div>':''}${canCopyVersion?'<div data-action="copy-version">创建版本副本</div><div data-action="copy-version-project">复制版本到其他项目</div>':''}`;
   menu.querySelector('[data-action="create-requirement"]')?.addEventListener('click',()=>{menu.remove();openRequirementModal(projectId,versionId);});
   menu.querySelector('[data-action="copy-version"]')?.addEventListener('click',()=>{menu.remove();createVersionCopy(projectId,versionId);});
   menu.querySelector('[data-action="copy-version-project"]')?.addEventListener('click',event=>{
@@ -628,6 +911,8 @@ function sanitizeRequirementHtml(value){
       if(!Number.isInteger(imageId)||imageId<=0){element.remove();return;}
       element.setAttribute('src',`/api/requirement-images/${imageId}/content`);
       element.setAttribute('alt','图片');
+      element.setAttribute('loading','lazy');
+      element.setAttribute('decoding','async');
       element.className='rich-content-image';
     }else if(element.tagName==='A'){
       const fileId=Number(element.getAttribute('data-requirement-file-id'));
@@ -670,6 +955,8 @@ function sanitizeSummaryHtml(value){
       element.setAttribute('src',`/api/summary-images/${imageId}/content`);
       element.setAttribute('class','rich-content-image');
       element.setAttribute('alt','图片');
+      element.setAttribute('loading','lazy');
+      element.setAttribute('decoding','async');
     }
   });
   return template.innerHTML;
@@ -693,7 +980,7 @@ function requirementTableContentHtml(rows){
 }
 
 function requirementImageMarkup(images){
-  return (images||[]).map(image=>`<p><img class="rich-content-image" data-requirement-image-id="${Number(image.id)}" src="${escapeHtml(image.content_url||`/api/requirement-images/${image.id}/content`)}" alt="图片"></p>`).join('');
+  return (images||[]).map(image=>`<p><img class="rich-content-image" data-requirement-image-id="${Number(image.id)}" src="${escapeHtml(image.content_url||`/api/requirement-images/${image.id}/content`)}" alt="图片" loading="lazy" decoding="async"></p>`).join('');
 }
 
 function formatRequirementFileSize(bytes){
@@ -765,7 +1052,7 @@ function removeRequirementTableRow(index){
 
 function renderRequirementList(){
   const list=$('#requirement-list');if(!list)return;
-  const canWrite=state.currentUser?.can_write===true;
+  const canWrite=hasPermission('manage_requirements');
   if(!state.requirements.length){list.innerHTML='<div class="empty-state requirement-empty">当前版本暂无需求记录</div>';return;}
   list.innerHTML=state.requirements.map(record=>{
     const content=requirementContentHtml(record)||'<span class="empty">未填写正文，点击编辑补充</span>';
@@ -776,7 +1063,7 @@ function renderRequirementList(){
 function renderRequirementModal(){
   const body=$('#requirement-body');if(!body)return;
   const record=state.editingRequirement;
-  const canWrite=state.currentUser?.can_write===true;
+  const canWrite=hasPermission('manage_requirements');
   body.innerHTML=`<div class="requirement-scope-tip">当前版本：${escapeHtml(state.requirementScope?.versionName||'')}</div>
     <div class="requirement-toolbar"><strong>需求记录列表</strong>${canWrite?'<button type="button" class="success" onclick="newRequirement()">新建需求记录</button>':''}</div>
     <div id="requirement-list"></div>
@@ -822,7 +1109,7 @@ async function deleteRequirement(id){
 async function uploadRequirementImages(id,files){
   if(!files.length)return [];
   const form=new FormData();files.forEach(file=>form.append('images',file));
-  const response=await fetch(`/api/requirements/${id}/images`,{method:'POST',body:form});
+  const response=await fetch(`/api/requirements/${id}/images`,authFetchOptions({method:'POST',body:form}));
   const result=await response.json().catch(()=>({}));
   if(response.status===404){
     // 浏览器页面可能在需求被删除、数据库恢复或切换版本后仍保留旧记录。
@@ -841,7 +1128,7 @@ async function uploadRequirementImages(id,files){
 async function uploadSummaryImages(id,files){
   if(!files.length)return [];
   const form=new FormData();files.forEach(file=>form.append('images',file));
-  const response=await fetch(`/api/summary-sections/${id}/images`,{method:'POST',body:form});
+  const response=await fetch(`/api/summary-sections/${id}/images`,authFetchOptions({method:'POST',body:form}));
   const result=await response.json().catch(()=>({}));
   if(!response.ok)throw new Error(result.message||'总结图片上传失败');
   return result.data||[];
@@ -868,7 +1155,7 @@ async function handlePastedSummaryImages(files,target,selectionRange){
 async function uploadRequirementFiles(id,files){
   if(!files.length)return [];
   const form=new FormData();files.forEach(file=>form.append('files',file));
-  const response=await fetch(`/api/requirements/${id}/files`,{method:'POST',body:form});
+  const response=await fetch(`/api/requirements/${id}/files`,authFetchOptions({method:'POST',body:form}));
   const result=await response.json().catch(()=>({}));
   if(!response.ok)throw new Error(result.message||'需求文件上传失败');
   return result.data||[];
@@ -979,6 +1266,7 @@ async function createProject(){
     state.expandedProjects.add(p.id);state.currentProject=p;state.versions[p.id]=[];state.currentVersion=null;
     renderProjects();$('#current-project-name').textContent=p.name;$('#current-version-name').textContent='';
     $('#stats-bar').innerHTML='<span>共 0 条</span>';
+    syncShareUrl(p,null);
     showToast('项目创建成功');
   }catch(err){showToast(err.message,'error');}
 }
@@ -995,9 +1283,10 @@ async function deleteProject(id){
     await api(`/api/projects/${id}`,{method:'DELETE',body:JSON.stringify({password:pwd})});
     state.expandedProjects.delete(id);delete state.versions[id];
     if(state.currentProject?.id===id){state.currentProject=null;state.currentVersion=null;}
+    syncShareUrl(state.currentProject,state.currentVersion);
     await loadProjects();renderProjects();
     if(state.projects.length){const f=state.projects[0];state.expandedProjects.add(f.id);state.currentProject=f;await loadVersionsForProject(f.id);renderProjects();$('#current-project-name').textContent=f.name;}
-    else{$('#current-project-name').textContent='未选择项目';$('#current-version-name').textContent='';$('#stats-bar').innerHTML='<span>共 0 条</span>';$('#case-table tbody').innerHTML='<tr><td colspan="100" class="empty-state">暂无项目</td></tr>';$('#pagination').innerHTML='';}
+    else{$('#current-project-name').textContent='未选择项目';$('#current-version-name').textContent='';$('#stats-bar').innerHTML='<span>共 0 条</span>';$('#case-table tbody').innerHTML='<tr><td colspan="100" class="empty-state">暂无项目</td></tr>';$('#pagination').innerHTML='';syncShareUrl(null,null);}
     showToast('项目已删除');
   }catch(err){showToast(err.message,'error');}
 }
@@ -1025,7 +1314,7 @@ async function deleteVersion(projectId,versionId){
   try{
     await api(`/api/projects/${projectId}/versions/${versionId}`,{method:'DELETE',body:JSON.stringify({password:pwd})});
     await loadVersionsForProject(projectId);
-    if(state.currentVersion?.id===versionId){state.currentVersion=null;state.cases=[];state.total=0;$('#case-table thead').innerHTML='';$('#case-table tbody').innerHTML='<tr><td colspan="100" class="empty-state">请选择版本</td></tr>';$('#pagination').innerHTML='';$('#stats-bar').innerHTML='<span>共 0 条</span>';$('#current-version-name').textContent=state.currentProject.name;}
+    if(state.currentVersion?.id===versionId){state.currentVersion=null;state.cases=[];state.total=0;syncShareUrl(state.currentProject,null);$('#case-table thead').innerHTML='';$('#case-table tbody').innerHTML='<tr><td colspan="100" class="empty-state">请选择版本</td></tr>';$('#pagination').innerHTML='';$('#stats-bar').innerHTML='<span>共 0 条</span>';$('#current-version-name').textContent=state.currentProject.name;}
     renderProjects();showToast('版本已删除');
   }catch(err){showToast(err.message,'error');}
 }
@@ -1069,7 +1358,7 @@ function updateStickyHeaderState(){
   const toggle=$('#sticky-header-toggle');
   if(toggle){
     toggle.checked=enabled;
-    toggle.disabled=state.currentUser?.can_write!==true||!state.currentVersion;
+    toggle.disabled=!hasPermission('manage_columns')||!state.currentVersion;
   }
 }
 
@@ -1236,7 +1525,7 @@ function renderSummaryModal(d){
         const caseNo=escapeHtml(item.case_no||'未编号');
         const caseTitle=escapeHtml(item.title||'未命名用例');
         const images=state.summaryShowImages?(item.images||[]):[];
-        const imageHtml=images.length?`<div class="summary-images">${images.map(image=>`<img src="${escapeHtml(image.content_url||'')}" alt="图片" title="点击放大" onclick="openLightbox(this.src)">`).join('')}</div>`:'';
+        const imageHtml=images.length?`<div class="summary-images">${images.map(image=>`<img src="${escapeHtml(image.content_url||'')}" alt="图片" title="点击放大" loading="lazy" decoding="async" onclick="openLightbox(this.src)">`).join('')}</div>`:'';
         return `<li><span class="summary-case-title">${caseTitle}</span>：<span class="summary-reason">${escapeHtml(item.reason||'未填写问题描述').replace(/\r?\n/g,'<br>')}</span>（${caseNo}）${imageHtml}</li>`;
       }).join('')+'</ol>':'<p class="empty">无</p>'}
     </div>`;
@@ -1402,7 +1691,7 @@ function renderTable(){
       :c.name;
     return `<th data-key="${escapeHtml(c.key)}" data-id="${c.id}" style="width:${c.width}px" title="${c.aggregate_type==='sum'?'数字求和列，排序优先级最低':''}"><span class="col-title">${escapeHtml(headerName)}</span>${state.editMode?'<div class="resize-handle"></div>':''}</th>`;
   }).join('');
-  thead.innerHTML=`<tr>${showSelection?'<th class="select-header" style="width:44px"><input type="checkbox" id="select-all-cases" title="全选当前页" onchange="toggleAllCases(this.checked)"></th>':''}${ths}${showActions?renderActionsHeader():''}</tr>`;
+  thead.innerHTML=`<tr>${showSelection?'<th class="select-header" style="width:44px"><input type="checkbox" id="select-all-cases" title="全选当前页；行首可按住拖动连续选择" onchange="toggleAllCases(this.checked)"></th>':''}${ths}${showActions?renderActionsHeader():''}</tr>`;
   bindColumnContextMenu();
   tbody.innerHTML='';
   tbody.removeEventListener('contextmenu',showEmptyCaseContextMenu);
@@ -1427,12 +1716,15 @@ function renderTable(){
     if(Number(state.casePasteTargetId)===Number(tc.id))tr.classList.add('case-paste-target');
     applyCaseRowHeightStyle(tr,Number(tc.row_height)||36);
     tr.addEventListener('mousedown',event=>{
+      // 首列由“单击/拖动选择”接管，不能让行级事件把它误判成
+      // 粘贴目标或格式编辑起点。
+      if(event.target.closest?.('.select-cell'))return;
       state.formatRowCaseId=tc.id;
       setCasePasteTargetFromEvent(event,tc.id);
       scheduleSaveViewAnchor(tc.id);
     });
     tr.addEventListener('contextmenu',showRowContextMenu);
-    tr.innerHTML=`${showSelection?`<td class="select-cell"><input type="checkbox" class="case-select" value="${tc.id}" onchange="updateSelectedCaseCount()" onclick="event.stopPropagation()" title="选择用例"></td>`:''}${cells.join('')}${showActions?renderActionsCell(tc.id):''}`;
+    tr.innerHTML=`${showSelection?`<td class="select-cell"><input type="checkbox" class="case-select" value="${tc.id}" onchange="updateSelectedCaseCount()" onclick="event.stopPropagation()" title="单击选择，按住拖动可连续选择"></td>`:''}${cells.join('')}${showActions?renderActionsCell(tc.id):''}`;
     tbody.appendChild(tr);
   });
   bindRowHeightResize();
@@ -1445,6 +1737,90 @@ function renderTable(){
 function toggleAllCases(checked){
   $$('.case-select').forEach(box=>{box.checked=checked;});
   updateSelectedCaseCount();
+}
+
+// 选择框支持 Excel 式的连续选择：单击只切换当前行，按住鼠标左键从一行
+// 拖到另一行时，把两行之间的当前页用例设置为同一选择状态。选择仍然只
+// 作用于当前已加载页，不会因为筛选、分页或合并单元格而误操作其他数据。
+function caseSelectBoxFromElement(element){
+  const cell=element?.closest?.('#case-table tbody .select-cell');
+  return cell?.querySelector('.case-select')||null;
+}
+
+function caseSelectBoxes(){
+  return Array.from(document.querySelectorAll('#case-table tbody .case-select'));
+}
+
+function updateCaseSelectionRange(box){
+  const drag=state.caseSelectionDrag;
+  if(!drag||!box)return;
+  const boxes=caseSelectBoxes();
+  const anchorIndex=boxes.findIndex(item=>Number(item.value)===drag.anchorId);
+  const targetIndex=boxes.indexOf(box);
+  if(anchorIndex<0||targetIndex<0)return;
+  const start=Math.min(anchorIndex,targetIndex);const end=Math.max(anchorIndex,targetIndex);
+  boxes.forEach((item,index)=>{
+    const inRange=index>=start&&index<=end;
+    item.checked=inRange?drag.checked:item.checked;
+    item.closest('.select-cell')?.classList.toggle('selection-drag-range',inRange);
+  });
+  drag.moved=drag.moved||targetIndex!==anchorIndex;
+  drag.targetIndex=targetIndex;
+  updateSelectedCaseCount();
+}
+
+function beginCaseSelectionDrag(event){
+  if(event.button!==0||!state.editMode||!state.currentVersion)return;
+  const box=caseSelectBoxFromElement(event.target);
+  if(!box)return;
+  // 选择框的默认点击会在拖动结束时再次反转状态，因此由这里统一接管。
+  event.preventDefault();event.stopPropagation();
+  const checked=!box.checked;
+  state.caseSelectionDrag={
+    pointerId:event.pointerId,
+    anchorId:Number(box.value),
+    targetIndex:-1,
+    checked,
+    moved:false,
+  };
+  box.checked=checked;
+  box.closest('.select-cell')?.classList.add('selection-drag-range');
+  updateSelectedCaseCount();
+  try{event.currentTarget.setPointerCapture(event.pointerId);}catch(error){/* 浏览器不支持时由 document 事件兜底 */}
+}
+
+function moveCaseSelectionDrag(event){
+  const drag=state.caseSelectionDrag;
+  if(!drag||drag.pointerId!==event.pointerId)return;
+  const element=document.elementFromPoint(event.clientX,event.clientY);
+  const box=caseSelectBoxFromElement(element);
+  if(box)updateCaseSelectionRange(box);
+}
+
+function finishCaseSelectionDrag(event){
+  const drag=state.caseSelectionDrag;
+  if(!drag||drag.pointerId!==event.pointerId)return;
+  document.querySelectorAll('#case-table tbody .selection-drag-range').forEach(cell=>cell.classList.remove('selection-drag-range'));
+  state.caseSelectionDrag=null;
+  // pointerdown 已经手动完成了单选/范围选择，拦截随后由浏览器补发的 click，
+  // 避免单击时状态被再次反转。键盘操作不经过这里，仍保留原生复选框行为。
+  state.caseSelectionSuppressClick=true;
+  setTimeout(()=>{state.caseSelectionSuppressClick=false;},120);
+  updateSelectedCaseCount();
+}
+
+function bindCaseSelectionDrag(){
+  const tbody=$('#case-table tbody');
+  if(!tbody||tbody.dataset.selectionDragBound==='true')return;
+  tbody.dataset.selectionDragBound='true';
+  tbody.addEventListener('pointerdown',beginCaseSelectionDrag);
+  document.addEventListener('pointermove',moveCaseSelectionDrag,{passive:true});
+  document.addEventListener('pointerup',finishCaseSelectionDrag);
+  document.addEventListener('pointercancel',finishCaseSelectionDrag);
+  document.addEventListener('click',event=>{
+    if(!state.caseSelectionSuppressClick||!event.target.closest?.('#case-table tbody .case-select'))return;
+    event.preventDefault();event.stopPropagation();
+  },true);
 }
 
 function updateSelectedCaseCount(){
@@ -1985,6 +2361,8 @@ function richTextHtml(value,forcedAlign=null){
       else{
         node.setAttribute('class','rich-content-image');
         node.setAttribute('alt',node.getAttribute('alt')||'图片');
+        node.setAttribute('loading','lazy');
+        node.setAttribute('decoding','async');
       }
     }
   });
@@ -2740,7 +3118,7 @@ function insertImageAtCaret(target,src,imageId=null,pendingToken=null,selectionR
   if(selectionRange&&target.contains(selectionRange.commonAncestorContainer))selection.addRange(selectionRange);
   else{const range=document.createRange();range.selectNodeContents(target);range.collapse(false);selection.addRange(range);}
   const range=selection.getRangeAt(0);const image=document.createElement('img');
-  image.className='rich-content-image';image.src=src;image.alt='图片';
+  image.className='rich-content-image';image.src=src;image.alt='图片';image.loading='lazy';image.decoding='async';
   if(imageId)image.setAttribute(imageAttribute,String(imageId));
   if(pendingToken)image.dataset.pendingImage=pendingToken;
   range.deleteContents();range.insertNode(image);range.setStartAfter(image);range.collapse(true);
@@ -2765,7 +3143,7 @@ async function pasteImageFromClipboard(){
 async function uploadImageFiles(caseId,files){
   if(!files.length)return [];
   const form=new FormData();files.forEach(file=>form.append('images',file));
-  const res=await fetch(`/api/cases/${caseId}/images`,{method:'POST',body:form});
+  const res=await fetch(`/api/cases/${caseId}/images`,authFetchOptions({method:'POST',body:form}));
   const data=await res.json().catch(()=>({}));if(!res.ok)throw new Error(data.message||'图片上传失败');
   return data.data||[];
 }
@@ -2820,7 +3198,7 @@ async function saveCase(){
     for(const pending of state.pendingEmbeddedImages){
       const image=uploadedByFile.get(pending.file);if(!image)continue;
       const src=getImageSrc(image);
-      const imageHtml=`<img class="rich-content-image" data-image-id="${image.id}" src="${escapeHtml(src)}" alt="图片">`;
+      const imageHtml=`<img class="rich-content-image" data-image-id="${image.id}" src="${escapeHtml(src)}" alt="图片" loading="lazy" decoding="async">`;
       const marker=new RegExp(`<img\\b[^>]*data-pending-image=["']${pending.token}["'][^>]*>`, 'gi');
       finalRemark=finalRemark.replace(marker,imageHtml);
       if(!finalRemark.includes(`data-image-id="${image.id}"`))finalRemark+=imageHtml;
@@ -3185,7 +3563,7 @@ async function uploadExcel(file){
   const importPosition=document.querySelector('input[name="import-position"]:checked')?.value||'bottom';
   const importPositionName=importPosition==='top'?'顶部':'底部';
   $('#import-progress').style.width='10%';$('#import-progress').textContent='解析中...';const form=new FormData();form.append('file',file);form.append('import_position',importPosition);
-  try{$('#import-progress').style.width='50%';const res=await fetch(`/api/projects/${state.currentProject.id}/versions/${state.currentVersion.id}/import`,{method:'POST',body:form});const data=await res.json();if(data.success){$('#import-progress').style.width='100%';$('#import-progress').textContent='100%';$('#import-result').textContent=`导入成功：共导入 ${data.data.imported} 条用例，已导入到${importPositionName}`;await loadColumns();await Promise.all([loadCases(),loadStats()]);setTimeout(()=>closeModal('#import-modal'),1200);}else{throw new Error(data.message);}}catch(err){$('#import-progress').style.width='0%';$('#import-progress').textContent='';$('#import-result').textContent='导入失败：'+err.message;showToast(err.message,'error');}
+  try{$('#import-progress').style.width='50%';const res=await fetch(`/api/projects/${state.currentProject.id}/versions/${state.currentVersion.id}/import`,authFetchOptions({method:'POST',body:form}));const data=await res.json();if(data.success){$('#import-progress').style.width='100%';$('#import-progress').textContent='100%';$('#import-result').textContent=`导入成功：共导入 ${data.data.imported} 条用例，已导入到${importPositionName}`;await loadColumns();await Promise.all([loadCases(),loadStats()]);setTimeout(()=>closeModal('#import-modal'),1200);}else{throw new Error(data.message);}}catch(err){$('#import-progress').style.width='0%';$('#import-progress').textContent='';$('#import-result').textContent='导入失败：'+err.message;showToast(err.message,'error');}
 }
 
 function formatBackupSize(bytes){
@@ -3197,18 +3575,26 @@ function formatBackupSize(bytes){
 }
 
 function showBackupPage(){
-  if(state.currentUser?.status!==2){showToast('只有管理员账号可以访问数据备份管理','error');return;}
+  if(!(state.currentUser?.is_super_admin===true&&state.currentUser?.username==='admin')){showToast('只有 admin 超级管理员可以访问数据备份管理','error');return;}
+  state.backupReturnToSettings=Boolean(state.settingsPage);
+  state.settingsPage=false;
   state.backupPage=true;
+  $('#settings-page').style.display='none';
   $('#main-workspace').style.display='none';
   $('#backup-page').style.display='flex';
-  loadBackups();
+  void loadBackups();
 }
 
 function hideBackupPage(){
   state.backupPage=false;
   state.selectedBackup=null;
   $('#backup-page').style.display='none';
-  $('#main-workspace').style.display='flex';
+  if(state.backupReturnToSettings){
+    state.backupReturnToSettings=false;
+    showSettingsPage('backup');
+  }else{
+    $('#main-workspace').style.display='flex';
+  }
   renderBackupList();
 }
 
@@ -3272,6 +3658,7 @@ async function restoreSelectedBackup(){
     showToast(`回滚成功，当前数据已先保存为 ${res.data.safety_backup}`);
     localStorage.removeItem(viewAnchorStorageKey());
     state.currentProject=null;state.currentVersion=null;state.versions={};state.projects=[];state.cases=[];state.backups=[];
+    syncShareUrl(null,null);
     hideBackupPage();
     await initApp();
   }catch(err){showToast(err.message,'error');button.disabled=false;}
@@ -3284,7 +3671,7 @@ async function exportCurrentVersionExcel(){
   const url=`/api/projects/${state.currentProject.id}/versions/${state.currentVersion.id}/export${query}`;
   try{
     showToast(selectedIds.length?`正在导出 ${selectedIds.length} 条用例，请稍候`:'正在生成 Excel，请稍候');
-    const res=await fetch(url);
+    const res=await fetch(url,authFetchOptions());
     if(!res.ok){const data=await res.json().catch(()=>({}));throw new Error(data.message||`导出失败 ${res.status}`);}
     const blob=await res.blob();
     const objectUrl=URL.createObjectURL(blob);
@@ -3299,7 +3686,7 @@ async function exportCurrentProjectExcel(){
   const url=`/api/projects/${state.currentProject.id}/export`;
   try{
     showToast('正在生成整个项目 Excel，请稍候');
-    const res=await fetch(url);
+    const res=await fetch(url,authFetchOptions());
     if(!res.ok){const data=await res.json().catch(()=>({}));throw new Error(data.message||`导出失败 ${res.status}`);}
     const blob=await res.blob();
     const objectUrl=URL.createObjectURL(blob);
@@ -3329,7 +3716,7 @@ async function downloadSummary(format){
   });
   try{
     showToast(`正在生成总结${format==='html'?' HTML':'图片'}，请稍候`);
-    const res=await fetch(`/api/projects/${state.currentProject.id}/versions/${state.currentVersion.id}/summary/export?${params}`);
+    const res=await fetch(`/api/projects/${state.currentProject.id}/versions/${state.currentVersion.id}/summary/export?${params}`,authFetchOptions());
     if(!res.ok){const data=await res.json().catch(()=>({}));throw new Error(data.message||`导出失败 ${res.status}`);}
     const blob=await res.blob();
     const objectUrl=URL.createObjectURL(blob);
@@ -3742,10 +4129,17 @@ $('#btn-add-project').onclick=createProject;
 $('#btn-import').onclick=openImportModal;
 $('#btn-columns').onclick=openColumnModal;
 $('#btn-export-excel').onclick=exportCurrentContextExcel;
-$('#btn-backup-management').onclick=showBackupPage;
+$('#btn-admin-settings').onclick=()=>showSettingsPage('users');
+$('#btn-settings-back').onclick=hideSettingsPage;
+$$('.settings-nav-item').forEach(item=>item.onclick=()=>switchSettingsSection(item.dataset.settingsSection,true));
+$('#btn-admin-add-user').onclick=()=>openAdminUserModal();
+$('#btn-admin-add-role').onclick=()=>openAdminRoleModal();
+$('#admin-user-save').onclick=saveAdminUser;
+$('#admin-role-save').onclick=saveAdminRole;
 $('#btn-backup-page-back').onclick=hideBackupPage;
 $('#btn-backup-refresh').onclick=loadBackups;
 $('#btn-backup-restore').onclick=restoreSelectedBackup;
+$('#btn-logout').onclick=doLogout;
 $('#btn-search').onclick=()=>{state.keyword=$('#search-input').value;state.page=1;loadCases();};
 $('#search-input').addEventListener('keydown',e=>{if(e.key==='Enter')$('#btn-search').click();});
 $('#status-filter-trigger').onclick=toggleStatusFilter;
@@ -3794,7 +4188,9 @@ async function setEditMode(enabled){
   }
 }
 $('#edit-mode-toggle').addEventListener('change',e=>{void setEditMode(e.target.checked);});
-$('#btn-toggle-sidebar').onclick=()=>{state.sidebarCollapsed=!state.sidebarCollapsed;$('#sidebar').classList.toggle('collapsed',state.sidebarCollapsed);};
+$('#btn-toggle-sidebar').onclick=toggleSidebar;
+updateSidebarToggle();
+bindCaseSelectionDrag();
 $('#table-wrapper').addEventListener('scroll',()=>scheduleSaveViewAnchor(),{passive:true});
 window.addEventListener('beforeunload',()=>saveViewAnchor());
 $('#btn-add-version').onclick=createVersion;
@@ -3830,3 +4226,6 @@ $('#cell-editor-input').addEventListener('keydown',e=>{
   if(e.key==='Enter'&&e.ctrlKey){e.preventDefault();saveCellEditor();}
 });
 $$('.modal-overlay').forEach(m=>{m.addEventListener('click',e=>{if(e.target===m)m.classList.remove('active');});});
+// 页面刷新后先用会话或 30 天 token 恢复登录，再加载项目/版本列表。
+// 这样用户不会因为刷新丢回登录页，也不会把未登录用户误放进主页面。
+void restoreLoginState();

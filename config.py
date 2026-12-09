@@ -1,4 +1,5 @@
 import os
+from datetime import timedelta
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -21,6 +22,16 @@ DELETE_PASSWORD = os.getenv('DELETE_PASSWORD', '000000')
 
 # Flask 会话签名；账号、密码和角色均存储在 MySQL，不再由配置文件维护。
 SECRET_KEY = os.getenv('SECRET_KEY', 'case-manager-local-secret-change-me')
+
+# 登录态配置：浏览器会话和 API token 均按 30 天有效。
+# token 单独使用盐值，避免把 Flask 会话签名和接口 token 混用；部署时可通过
+# AUTH_TOKEN_SALT 环境变量替换默认值。
+AUTH_TOKEN_SALT = os.getenv(
+    'AUTH_TOKEN_SALT',
+    'case-manager-auth-token-salt-change-me',
+)
+AUTH_TOKEN_MAX_AGE = int(os.getenv('AUTH_TOKEN_MAX_AGE', 30 * 24 * 60 * 60))
+SESSION_LIFETIME = timedelta(seconds=AUTH_TOKEN_MAX_AGE)
 
 os.makedirs(BACKUP_DIR, exist_ok=True)
 

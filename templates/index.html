@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>用例管理平台</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=20261127-01">
+  <link rel="stylesheet" href="/static/css/style.css?v=20261204-03">
 </head>
 <body>
   <!-- 登录页 -->
@@ -32,11 +32,13 @@
         <button id="btn-summary" class="summary-btn" disabled>总结结果</button>
       </div>
       <div class="topbar-right">
-        <span id="current-user-role" class="account-role-hint" aria-live="polite"></span>
-        <button id="btn-columns">列设置</button>
         <button id="btn-import">用例导入</button>
         <button id="btn-export-excel">下载当前版本 Excel</button>
-        <button id="btn-backup-management" class="admin-only">数据备份管理</button>
+        <button id="btn-admin-settings" class="admin-only">设置</button>
+        <div class="account-menu">
+          <span id="current-user-role" class="account-role-hint" aria-live="polite"></span>
+          <button id="btn-logout" class="account-logout" title="退出当前账号">退出登录</button>
+        </div>
       </div>
     </div>
 
@@ -44,7 +46,6 @@
       <!-- 侧边栏 -->
       <div class="sidebar" id="sidebar">
         <div class="sidebar-header">
-          <button id="btn-toggle-sidebar" class="secondary" title="收起/展开项目列表">☰</button>
           <h3>项目列表</h3>
           <button id="btn-add-project">新建</button>
         </div>
@@ -62,6 +63,7 @@
               <button id="btn-refresh-cases" class="secondary" title="仅刷新当前版本的用例">刷新用例</button>
             </div>
             <div class="toolbar-primary-actions">
+              <button id="btn-columns" title="仅设置当前版本的列">列设置</button>
               <button id="btn-quick-add" class="success">快速添加行</button>
               <button id="btn-merge-cells" class="secondary">合并单元格</button>
               <span id="quick-add-actions" class="quick-add-actions" style="display:none">
@@ -71,6 +73,12 @@
             </div>
           </div>
           <div class="toolbar-query-row">
+            <div class="sidebar-toggle-row">
+              <button id="btn-toggle-sidebar" class="sidebar-toggle-button" type="button" title="收起侧栏" aria-expanded="true">
+                <span id="sidebar-toggle-icon" class="sidebar-toggle-icon" aria-hidden="true">◀</span>
+                <span id="sidebar-toggle-label">收起侧栏</span>
+              </button>
+            </div>
             <div class="toolbar-search-box">
               <div class="search-box">
                 <input type="text" id="search-input" placeholder="搜索用例标题/序号/模块">
@@ -110,7 +118,7 @@
     <!-- 管理员专用的数据备份管理页；备份本身由后台定时器自动生成。 -->
     <section id="backup-page" class="backup-page" aria-label="数据备份管理" style="display:none">
       <div class="backup-page-header">
-        <button id="btn-backup-page-back" class="secondary">返回</button>
+        <button id="btn-backup-page-back" class="secondary">返回设置</button>
         <div>
           <h2>数据备份管理</h2>
           <p>系统每 12 小时自动备份一次，备份保留 7 天。回滚前会自动保存当前数据。</p>
@@ -131,6 +139,37 @@
             <button id="btn-backup-restore" class="danger" disabled>回滚到此备份</button>
             <p class="backup-warning">回滚会覆盖当前数据库。系统会先自动生成一份“回滚前保护备份”。</p>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- admin 专用设置页：账号、角色和数据库备份入口。 -->
+    <section id="settings-page" class="settings-page" aria-label="系统设置" style="display:none">
+      <div class="settings-page-header">
+        <button id="btn-settings-back" class="secondary">返回首页</button>
+        <div>
+          <h2>设置</h2>
+          <p>账号、角色和数据库备份仅对超级管理员开放。</p>
+        </div>
+      </div>
+      <div class="settings-layout">
+        <nav class="settings-nav" aria-label="设置菜单">
+          <button type="button" class="settings-nav-item active" data-settings-section="users">账号管理</button>
+          <button type="button" class="settings-nav-item" data-settings-section="roles">角色管理</button>
+          <button type="button" class="settings-nav-item" data-settings-section="backup">数据库备份</button>
+        </nav>
+        <div class="settings-content">
+          <section id="settings-users-panel" class="settings-panel">
+            <div class="settings-panel-header"><div><h3>账号管理</h3><p>不显示超级管理员 admin；密码会以加盐哈希保存。</p></div><button id="btn-admin-add-user" class="success">新增账号</button></div>
+            <div class="settings-table-wrap"><table class="settings-table"><thead><tr><th>账号</th><th>角色</th><th>数据范围</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead><tbody id="admin-users-table"></tbody></table></div>
+          </section>
+          <section id="settings-roles-panel" class="settings-panel" style="display:none">
+            <div class="settings-panel-header"><div><h3>角色管理</h3><p>权限保存到数据库角色表，可按当前功能自由组合。</p></div><button id="btn-admin-add-role" class="success">新增角色</button></div>
+            <div class="settings-table-wrap"><table class="settings-table"><thead><tr><th>角色</th><th>说明</th><th>权限数量</th><th>使用账号</th><th>状态</th><th>操作</th></tr></thead><tbody id="admin-roles-table"></tbody></table></div>
+          </section>
+          <section id="settings-backup-panel" class="settings-panel" style="display:none">
+            <div class="settings-panel-header"><div><h3>数据库备份</h3><p>点击左侧“数据库备份”后直接进入备份列表，支持查看自动备份和受密码保护的回滚。</p></div></div>
+          </section>
         </div>
       </div>
     </section>
@@ -273,6 +312,34 @@
     </div>
   </div>
 
+  <!-- 设置编辑弹窗：复用同一套表单，避免为账号和角色再拆多个页面。 -->
+  <div class="modal-overlay" id="admin-user-modal">
+    <div class="modal settings-modal">
+      <div class="modal-header"><h3 id="admin-user-modal-title">新增账号</h3><button class="close-btn" onclick="closeModal('#admin-user-modal')">&times;</button></div>
+      <div class="modal-body admin-form-grid">
+        <label>账号<input id="admin-user-name" autocomplete="off"></label>
+        <label>密码<input id="admin-user-password" type="password" autocomplete="new-password" placeholder="新增必填，修改时留空表示不改"></label>
+        <label>角色<select id="admin-user-role"></select></label>
+        <label>数据范围<input id="admin-user-scope" value="shared" placeholder="shared 或独立范围标识"></label>
+        <label class="admin-form-check"><input id="admin-user-active" type="checkbox" checked> 启用账号</label>
+      </div>
+      <div class="modal-footer"><button class="secondary" onclick="closeModal('#admin-user-modal')">取消</button><button id="admin-user-save">保存</button></div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="admin-role-modal">
+    <div class="modal settings-modal settings-role-modal">
+      <div class="modal-header"><h3 id="admin-role-modal-title">新增角色</h3><button class="close-btn" onclick="closeModal('#admin-role-modal')">&times;</button></div>
+      <div class="modal-body admin-form-grid">
+        <label>角色名称<input id="admin-role-name"></label>
+        <label>角色说明<textarea id="admin-role-description" rows="2"></textarea></label>
+        <label class="admin-form-check"><input id="admin-role-active" type="checkbox" checked> 启用角色</label>
+        <div class="permission-editor"><strong>功能权限</strong><div id="admin-role-permissions" class="permission-grid"></div></div>
+      </div>
+      <div class="modal-footer"><button class="secondary" onclick="closeModal('#admin-role-modal')">取消</button><button id="admin-role-save">保存</button></div>
+    </div>
+  </div>
+
   <!-- 图片灯箱 -->
   <div class="lightbox" id="lightbox">
     <span class="lightbox-close" onclick="closeLightbox()">&times;</span>
@@ -336,6 +403,6 @@
     });
     document.getElementById('lightbox-img').addEventListener('pointerup', () => {lightboxDrag=null;});
   </script>
-  <script src="/static/js/app.js?v=20261127-01"></script>
+  <script src="/static/js/app.js?v=20261204-02"></script>
 </body>
 </html>

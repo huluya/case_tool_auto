@@ -70,6 +70,9 @@ class Role(db.Model):
     # 权限由角色表维护，应用只读取这些字段，不根据角色名称或状态码硬编码判断。
     can_write = db.Column(db.Boolean, nullable=True, default=None)
     can_manage = db.Column(db.Boolean, nullable=True, default=None)
+    # JSON 对象保存角色权限，例如 {"view_data": true, "edit_cases": true}。
+    # 权限必须落库，新增角色或修改角色后无需改代码即可生效。
+    permissions = db.Column(db.Text, nullable=False, default='{}')
     is_active = db.Column(db.Boolean, nullable=False, default=True)
     created_at = db.Column(db.DateTime, default=datetime.now)
 
@@ -84,12 +87,21 @@ class User(db.Model):
     role_id = db.Column(db.Integer, db.ForeignKey('roles.id'), nullable=False)
     # 数据范围由账号记录维护。shared 为正式账号共用数据，其他值表示独立演示/客户空间。
     data_scope = db.Column(db.String(100), nullable=False, default='shared')
+    # 只有这个字段为真且账号名为 admin 的账号可以进入“设置”管理账号和角色。
+    # 该字段用于保护超级管理员，不向账号管理列表展示。
+    is_super_admin = db.Column(db.Boolean, nullable=False, default=False)
+    # 每次退出登录或修改密码都会递增，令旧 token 立即失效。
+    token_version = db.Column(db.Integer, nullable=False, default=0)
     is_active = db.Column(db.Boolean, nullable=False, default=True)
     created_at = db.Column(db.DateTime, default=datetime.now)
     updated_at = db.Column(db.DateTime, default=datetime.now, onupdate=datetime.now)
 
     def to_dict(self):
         role = self.role
+        try:
+            permissions = json.loads(role.permissions or '{}') if role else {}
+        except (TypeError, ValueError):
+            permissions = {}
         return {
             'id': self.id,
             'username': self.username,
@@ -98,6 +110,8 @@ class User(db.Model):
             'role_name': role.name if role else '',
             'can_write': bool(role.can_write) if role and role.can_write is not None else False,
             'can_manage': bool(role.can_manage) if role and role.can_manage is not None else False,
+            'permissions': [key for key, enabled in permissions.items() if enabled],
+            'is_super_admin': bool(self.is_super_admin),
             'data_scope': self.data_scope or 'shared',
             'is_active': self.is_active,
         }

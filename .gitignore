@@ -9,12 +9,12 @@ __pycache__/
 .env
 *.log
 
-# 运行时数据：数据库备份不提交到代码仓库
+# 运行时数据：数据库备份不提交到代码仓库；初始化 SQL 单独保留在仓库中
 backups/
-!backups/
-backups/*
-!backups/case_manager_schema.sql
-Data_Backup/
+Data_Backup/*
+!Data_Backup/
+!Data_Backup/case_manager.sql
+release/
 
 # IDE 本地配置
 .idea/
@@ -22,3 +22,7 @@ Data_Backup/
 
 # 仅在本机查看的完整 HTML 文档
 case_tool_user_guide.html
+
+# 本机临时测试文件，可能包含账号、token 或接口调用数据
+passwords.db
+templates/test.py
